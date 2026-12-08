@@ -406,3 +406,208 @@
   color: var(--color-led-warn);
 }
 
+/* ---- expandable ply stack drawer, bar-range inpaint & chop grid ---- */
+
+.loom-node--expanded {
+  z-index: 5;
+}
+
+.loom-node__range {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  z-index: 2;
+  border-left: 1.5px solid var(--color-cue);
+  border-right: 1.5px solid var(--color-cue);
+  background: color-mix(in srgb, var(--color-cue) 18%, transparent);
+  pointer-events: none;
+}
+
+.loom-node__inpaint-pill {
+  position: absolute;
+  left: var(--space-2);
+  bottom: calc(100% + var(--space-1));
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-s);
+  background: var(--color-surface);
+}
+
+.loom-node__inpaint-pill .ui-button {
+  height: 22px;
+  padding: 0 var(--space-2);
+  font: var(--text-xs) var(--font-mono);
+  text-transform: none;
+}
+
+.loom-node__drawer {
+  position: absolute;
+  left: 0;
+  width: max(100%, 340px);
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-m);
+  background: var(--color-glass-drawer);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 14px 32px -14px var(--color-shadow);
+  cursor: default;
+}
+
+.loom-node__plies {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.loom-ply {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: 30px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--color-surface) 72%, transparent);
+}
+
+.loom-ply--muted {
+  opacity: 0.45;
+}
+
+.loom-ply__role {
+  flex: none;
+  min-width: 48px;
+  padding: 1px var(--space-1);
+  border-radius: var(--radius-s);
+  font: 700 var(--text-xs) var(--font-mono);
+  text-align: center;
+  color: var(--color-text);
+  background: color-mix(in srgb, var(--color-text) 10%, transparent);
+  cursor: grab;
+}
+
+.loom-ply__role--drums {
+  color: var(--color-accent-lime);
+}
+
+.loom-ply__role--bass {
+  color: var(--color-accent-violet-strong);
+}
+
+.loom-ply__role--vocals {
+  color: var(--color-aurora-pink);
+}
+
+.loom-ply__role--other,
+.loom-ply__role--guitar,
+.loom-ply__role--piano {
+  color: var(--color-accent-cyan);
+}
+
+.loom-ply__takes {
+  flex: none;
+  display: flex;
+  gap: 2px;
+}
+
+.loom-ply__wave {
+  flex: 1 1 60px;
+  min-width: 40px;
+  height: 18px;
+}
+
+.loom-ply__peaks {
+  fill: var(--loom-node-tint);
+  opacity: 0.68;
+}
+
+.loom-ply .ui-button {
+  flex: none;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 var(--space-1);
+  font: var(--text-xs) var(--font-mono);
+  text-transform: none;
+}
+
+.loom-ply__gain {
+  flex: 0 0 64px;
+}
+
+.loom-ply__gain .ui-slider__head,
+.loom-node__stems-bar .ui-field__label,
+.loom-node__chop .ui-segmented-field__label,
+.loom-node__chop .ui-field__label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+
+.loom-node__drawer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-top: var(--space-1);
+  border-top: 1px solid var(--color-border);
+}
+
+.loom-node__drawer-bar .ui-button,
+.loom-node__drawer-bar .ui-field__input {
+  height: 24px;
+  font: var(--text-xs) var(--font-mono);
+  text-transform: none;
+}
+
+.loom-node__stems-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.loom-node__chop {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 6px);
+  width: max(100%, 420px);
+  z-index: 6;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-s);
+  background: var(--color-glass-drawer);
+  backdrop-filter: blur(12px);
+  cursor: default;
+}
+
+.loom-node__chop-steps,
+.loom-node__chop-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.loom-node__chop .ui-button,
+.loom-node__chop .ui-segmented__option,
+.loom-node__chop .ui-field__input {
+  height: 22px;
+  min-width: 20px;
+  padding: 0 var(--space-1);
+  font: var(--text-xs) var(--font-mono);
+  text-transform: none;
+}
+

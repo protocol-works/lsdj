@@ -183,6 +183,35 @@ def run_deck_worker(
                         clip_queue.put((cmd["id"], {"error": "render failed"}))
                     else:
                         clip_queue.put((cmd["id"], {"pcm": pcm}))
+            elif kind == "render_a2a":
+                if clip_queue is None:
+                    logger.warning(
+                        "deck %s: render_a2a with no clip queue; dropped", deck_id
+                    )
+                elif playing:
+                    clip_queue.put((cmd["id"], {"error": "deck is playing"}))
+                else:
+                    try:
+                        pcm = engine.render_a2a_clip(
+                            cmd["prompts"],
+                            cmd["seconds"],
+                            role=cmd.get("role"),
+                            input_pcm=cmd.get("input_pcm"),
+                            prefix_pcm=cmd.get("prefix_pcm"),
+                            include_prefix=bool(cmd.get("include_prefix", True)),
+                            cfg_musiccoca=cmd.get("cfg_musiccoca"),
+                            cfg_audio=cmd.get("cfg_audio"),
+                            cfg_role=cmd.get("cfg_role"),
+                            temperature=cmd.get("temperature"),
+                            top_k=cmd.get("top_k"),
+                        )
+                    except Exception as error:
+                        logger.exception("deck %s: render_a2a failed", deck_id)
+                        clip_queue.put(
+                            (cmd["id"], {"error": str(error) or "render_a2a failed"})
+                        )
+                    else:
+                        clip_queue.put((cmd["id"], {"pcm": pcm}))
             elif kind == "embed_sample":
                 started = time.monotonic()
                 try:

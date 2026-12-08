@@ -50,7 +50,10 @@ class FakeRenderWorker:
 
     def send(self, command):
         self.cmd_queue.put(command)
-        if command.get("type") == "render_clip" and self.render_response is not None:
+        if (
+            command.get("type") in ("render_clip", "render_a2a")
+            and self.render_response is not None
+        ):
             self.clip_queue.put((command["id"], self.render_response))
 
 
@@ -781,3 +784,81 @@ def test_models_endpoint_returns_list_and_ram(client, monkeypatch):
     assert body["sample_rate"] == 48000
     assert body["total_ram_gb"] > 0
     assert "mrt2_small" in body["model_ram_estimate_gb"]
+
+
+def test_generate_forwards_weighted_prompts_when_blending(client, monkeypatch):
+    calls = []
+
+    async def fake_generate(prompt, seconds, kind, **options):
+        calls.append((prompt, seconds, kind, options))
+        return b"RIFFwav"
+
+    monkeypatch.setattr(controller.sa3, "generate", fake_generate)
+    response = client.post(
+        "/api/generate",
+        json=generate_request(
+            prompt="acid 303, dub chords, 124 BPM",
+            prompts=[
+                {"text": "acid 303, 124 BPM", "weight": 0.7},
+                {"text": "dub chords, 124 BPM", "weight": 0.3},
+            ],
+        ),
+    )
+    assert response.status_code == 200
+    assert calls[0][3] == {
+        "prompts": [("acid 303, 124 BPM", 0.7), ("dub chords, 124 BPM", 0.3)]
+    }
+
+
+def test_loom_a2a_endpoint_handles_multipart_accompaniment_and_morphing(
+    client, render_worker
+):
+    render_worker.model = "mrt3_base"
+    render_worker.render_response = {"pcm": b"\x00" * (48_000 * 2 * 4)}
+
+    metadata = {
+        "seconds": 2.0,
+        "role": "bass",
+        "includePrefix": False,
+        "prompts": [
+            {
+                "kind": "text",
+                "text": "rolling 303 bass",
+                "weight": 1.0,
+                "endWeight": 0.2,
+            },
+            {
+                "kind": "audio",
+                "text": "dub ref",
+                "audioPart": "prompt_audio_1",
+                "weight": 0.2,
+                "endWeight": 1.0,
+            },
+        ],
+    }
+    wav48 = pcm16_wav(sample_rate=48_000, channels=2, frames=1920)
+    response = client.post(
+        "/api/loom/a2a",
+        files=[
+            ("request", (None, json.dumps(metadata))),
+            ("input_audio", ("in.wav", wav48, "audio/wav")),
+            ("prefix_audio", ("pre.wav", wav48, "audio/wav")),
+            ("prompt_audio_1", ("ref.wav", wav48, "audio/wav")),
+        ],
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "audio/wav"
+    cmd = render_worker.cmd_queue.get_nowait()
+    assert cmd["type"] == "render_a2a"
+    assert cmd["role"] == "bass"
+    assert cmd["include_prefix"] is False
+    assert len(cmd["input_pcm"]) == 1920 * 2 * 4
+    assert len(cmd["prefix_pcm"]) == 1920 * 2 * 4
+    assert cmd["prompts"][0] == {
+        "kind": "text",
+        "text": "rolling 303 bass",
+        "weight": 1.0,
+        "end_weight": 0.2,
+    }
+    assert cmd["prompts"][1]["kind"] == "audio"
+    assert len(cmd["prompts"][1]["pcm"]) == 1920 * 2 * 4

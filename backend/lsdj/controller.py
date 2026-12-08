@@ -20,6 +20,7 @@ import queue
 import time
 import wave
 
+import numpy as np
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,7 +28,7 @@ from fastapi.responses import Response
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import engine, loras, sa3
+from . import engine, loras, sa3, stems
 from .worker import run_deck_worker
 
 logger = logging.getLogger(__name__)
@@ -142,11 +143,18 @@ class RenderProcess:
 render_state: dict = {"worker": None}
 
 
-def ensure_render_worker() -> RenderProcess:
+def ensure_render_worker(model: str | None = None) -> RenderProcess:
     worker = render_state["worker"]
-    if worker is None or not worker.process.is_alive():
-        worker = RenderProcess()
-        render_state["worker"] = worker
+    if worker is not None and worker.process.is_alive():
+        if model is None or getattr(worker, "model", model) == model:
+            return worker
+        if hasattr(worker, "shutdown"):
+            worker.shutdown()
+        else:
+            discard_render_worker(worker)
+        worker = None
+    worker = RenderProcess() if model is None else RenderProcess(model=model)
+    render_state["worker"] = worker
     return worker
 
 
@@ -532,6 +540,54 @@ def _validate_generate_request(
             )
         options["inpaint_range"] = (float(start), float(end))
 
+    if "prompts" in parsed:
+        raw_prompts = parsed["prompts"]
+        if not isinstance(raw_prompts, list) or not (1 <= len(raw_prompts) <= 8):
+            raise HTTPException(
+                status_code=422,
+                detail="'prompts' must be an array of 1 to 8 entries",
+            )
+        validated_prompts: list[tuple[str, float]] = []
+        for entry in raw_prompts:
+            if not isinstance(entry, dict):
+                raise HTTPException(
+                    status_code=422, detail="'prompts' entries must be objects"
+                )
+            text = entry.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise HTTPException(
+                    status_code=422,
+                    detail="'prompts[].text' must be a non-empty string",
+                )
+            text = text.strip()
+            if len(text) > sa3.MAX_PROMPT_LENGTH:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "'prompts[].text' must be at most "
+                        f"{sa3.MAX_PROMPT_LENGTH} characters"
+                    ),
+                )
+            weight = entry.get("weight", 1.0)
+            if (
+                isinstance(weight, bool)
+                or not isinstance(weight, (int, float))
+                or not math.isfinite(weight)
+                or not 0.0 <= float(weight) <= 10.0
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="'prompts[].weight' must be between 0 and 10",
+                )
+            validated_prompts.append((text, float(weight)))
+        if not any(w > 0 for _, w in validated_prompts):
+            raise HTTPException(
+                status_code=422,
+                detail="'prompts' requires at least one positive weight",
+            )
+        if len(validated_prompts) > 1:
+            options["prompts"] = validated_prompts
+
     if init_audio is not None:
         options["init_audio"] = init_audio
     return prompt, float(seconds), kind, options
@@ -639,6 +695,327 @@ async def generate_audio(request: Request) -> Response:
         logger.warning("generation failed: %s", error)
         raise HTTPException(status_code=502, detail=str(error)) from None
     return Response(content=wav, media_type="audio/wav")
+
+
+@app.get("/api/stems/models")
+def list_stem_models() -> dict:
+    """Supported MLX stem separation presets and their on-disk status."""
+    return {
+        "default": stems.DEFAULT_STEM_MODEL,
+        "models": stems.list_stem_models(),
+    }
+
+
+@app.post("/api/stems/separate")
+async def separate_stems(request: Request) -> dict:
+    """Separate an audio clip into 48 kHz stereo stems via pure-MLX presets.
+
+    Accepts either raw `audio/wav` (`?model=htdemucs`) or `multipart/form-data`
+    with an `audio` WAV file part and optional `model` field.
+    """
+    model_id = request.query_params.get("model", stems.DEFAULT_STEM_MODEL).strip()
+    content_type = request.headers.get("content-type", "")
+    media_type = content_type.partition(";")[0].strip().lower()
+
+    if media_type == "multipart/form-data":
+        multipart_req = await _bounded_multipart_request(request)
+        async with multipart_req.form(
+            max_files=1,
+            max_fields=2,
+            max_part_size=MAX_MULTIPART_BODY_BYTES,
+        ) as form:
+            if isinstance(form.get("model"), str) and str(form.get("model")).strip():
+                model_id = str(form.get("model")).strip()
+            upload = form.get("audio")
+            if not isinstance(upload, UploadFile):
+                raise HTTPException(
+                    status_code=422,
+                    detail="multipart body must include an 'audio' WAV file",
+                )
+            wav_bytes = await upload.read(sa3.MAX_INIT_AUDIO_BYTES + 1)
+            if len(wav_bytes) > sa3.MAX_INIT_AUDIO_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"'audio' must be at most {sa3.MAX_INIT_AUDIO_BYTES} bytes",
+                )
+    elif media_type in ("audio/wav", "audio/x-wav", "application/octet-stream"):
+        wav_bytes = await _read_capped_body(
+            request,
+            sa3.MAX_INIT_AUDIO_BYTES,
+            f"'audio' must be at most {sa3.MAX_INIT_AUDIO_BYTES} bytes",
+        )
+    else:
+        raise HTTPException(
+            status_code=422,
+            detail="content type must be audio/wav or multipart/form-data",
+        )
+
+    if not wav_bytes:
+        raise HTTPException(status_code=422, detail="'audio' must be non-empty WAV")
+    if model_id not in stems.STEM_MODELS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"unknown stem model '{model_id}'",
+        )
+
+    try:
+        separated = await stems.separate_wav_bytes(wav_bytes, model_id=model_id)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+    except stems.StemSeparationError as error:
+        logger.warning("stem separation failed (%s): %s", model_id, error)
+        raise HTTPException(status_code=502, detail=str(error)) from None
+
+    return {
+        "model": model_id,
+        "sampleRate": stems.TARGET_SAMPLE_RATE,
+        "stems": [item.to_api_dict() for item in separated],
+    }
+
+
+def _wav_to_48k_f32_pcm(wav_bytes: bytes, label: str) -> bytes:
+    try:
+        stereo_cf, sr = stems.decode_wav_stereo(wav_bytes)
+        resampled = stems.resample_stereo(stereo_cf, sr, engine.SAMPLE_RATE)
+    except ValueError as error:
+        raise HTTPException(
+            status_code=422, detail=f"'{label}' invalid WAV: {error}"
+        ) from None
+    return np.ascontiguousarray(resampled.T, dtype="<f4").tobytes()
+
+
+async def _parse_loom_a2a_body(
+    request: Request,
+) -> tuple[dict, dict[str, bytes]]:
+    content_type = request.headers.get("content-type", "")
+    media_type = content_type.partition(";")[0].strip().lower()
+    if media_type == "application/json":
+        body = await _read_capped_body(
+            request, sa3.MAX_GENERATE_METADATA_BYTES, "request body is too large"
+        )
+        try:
+            parsed = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise HTTPException(status_code=422, detail="body must be JSON") from None
+        return parsed, {}
+    if media_type != "multipart/form-data":
+        raise HTTPException(
+            status_code=422,
+            detail="content type must be application/json or multipart/form-data",
+        )
+    multipart_req = await _bounded_multipart_request(request)
+    files: dict[str, bytes] = {}
+    parsed: dict | None = None
+    async with multipart_req.form(
+        max_files=12,
+        max_fields=2,
+        max_part_size=MAX_MULTIPART_BODY_BYTES,
+    ) as form:
+        for name, value in form.multi_items():
+            if name == "request" and isinstance(value, str):
+                try:
+                    parsed = json.loads(value)
+                except json.JSONDecodeError:
+                    raise HTTPException(
+                        status_code=422, detail="'request' must be JSON"
+                    ) from None
+            elif isinstance(value, UploadFile):
+                raw = await value.read(sa3.MAX_INIT_AUDIO_BYTES + 1)
+                if len(raw) > sa3.MAX_INIT_AUDIO_BYTES:
+                    raise HTTPException(
+                        status_code=413, detail=f"'{name}' WAV is too large"
+                    )
+                files[name] = raw
+    if not isinstance(parsed, dict):
+        raise HTTPException(
+            status_code=422, detail="multipart body requires a 'request' JSON field"
+        )
+    return parsed, files
+
+
+@app.post("/api/loom/a2a")
+async def render_loom_a2a(request: Request) -> Response:
+    """Offline MRT3 (`mrt3_base`) Loom render: vertical stem accompaniment,
+    horizontal `forced_tokens` continuation, single-ply inpaint, and weighted
+    text + audio morphing prompts.
+    """
+    parsed, files = await _parse_loom_a2a_body(request)
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=422, detail="body must be a JSON object")
+
+    seconds = parsed.get("seconds")
+    if (
+        isinstance(seconds, bool)
+        or not isinstance(seconds, (int, float))
+        or not math.isfinite(seconds)
+        or not sa3.MIN_SECONDS <= float(seconds) <= RENDER_MAX_SECONDS
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=f"'seconds' must be {sa3.MIN_SECONDS}-{RENDER_MAX_SECONDS:g}",
+        )
+
+    role = parsed.get("role")
+    if role is not None and (not isinstance(role, str) or role not in engine.A2A_ROLES):
+        raise HTTPException(
+            status_code=422,
+            detail=f"'role' must be one of {list(engine.A2A_ROLES)} or null",
+        )
+
+    raw_prompts = parsed.get("prompts")
+    if raw_prompts is None and isinstance(parsed.get("prompt"), str):
+        raw_prompts = [{"kind": "text", "text": parsed["prompt"], "weight": 1.0}]
+    if not isinstance(raw_prompts, list) or not (1 <= len(raw_prompts) <= 8):
+        raise HTTPException(
+            status_code=422,
+            detail="'prompts' must be an array of 1 to 8 prompt chips",
+        )
+
+    worker_prompts: list[dict] = []
+    for idx, chip in enumerate(raw_prompts):
+        if not isinstance(chip, dict):
+            raise HTTPException(
+                status_code=422, detail="'prompts' entries must be objects"
+            )
+        kind = chip.get("kind", "text")
+        w0 = chip.get("weight", 1.0)
+        w1 = chip.get("endWeight", chip.get("end_weight"))
+        if (
+            isinstance(w0, bool)
+            or not isinstance(w0, (int, float))
+            or not math.isfinite(w0)
+            or not 0.0 <= float(w0) <= 10.0
+        ):
+            raise HTTPException(
+                status_code=422, detail="'prompts[].weight' must be 0-10"
+            )
+        if w1 is not None and (
+            isinstance(w1, bool)
+            or not isinstance(w1, (int, float))
+            or not math.isfinite(w1)
+            or not 0.0 <= float(w1) <= 10.0
+        ):
+            raise HTTPException(
+                status_code=422, detail="'prompts[].endWeight' must be 0-10"
+            )
+        if kind == "audio":
+            part_name = chip.get("audioPart") or f"prompt_audio_{idx}"
+            if not isinstance(part_name, str) or part_name not in files:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"missing audio part '{part_name}' for audio prompt chip",
+                )
+            pcm = _wav_to_48k_f32_pcm(files[part_name], part_name)
+            worker_prompts.append(
+                {
+                    "kind": "audio",
+                    "pcm": pcm,
+                    "weight": float(w0),
+                    "end_weight": None if w1 is None else float(w1),
+                }
+            )
+        else:
+            text = chip.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise HTTPException(
+                    status_code=422,
+                    detail="text prompt chip requires non-empty 'text'",
+                )
+            worker_prompts.append(
+                {
+                    "kind": "text",
+                    "text": text.strip()[: sa3.MAX_PROMPT_LENGTH],
+                    "weight": float(w0),
+                    "end_weight": None if w1 is None else float(w1),
+                }
+            )
+
+    if not any(
+        p["weight"] > 0 or (p["end_weight"] is not None and p["end_weight"] > 0)
+        for p in worker_prompts
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="'prompts' requires at least one positive weight",
+        )
+
+    input_pcm = (
+        _wav_to_48k_f32_pcm(files["input_audio"], "input_audio")
+        if "input_audio" in files
+        else None
+    )
+    prefix_pcm = (
+        _wav_to_48k_f32_pcm(files["prefix_audio"], "prefix_audio")
+        if "prefix_audio" in files
+        else None
+    )
+    include_prefix = bool(
+        parsed.get("includePrefix", parsed.get("include_prefix", True))
+    )
+
+    cfg_musiccoca = _generation_number(
+        parsed,
+        "cfg_musiccoca",
+        engine.A2A_MIN_CFG_MUSICCOCA,
+        engine.A2A_MAX_CFG_MUSICCOCA,
+    )
+    cfg_audio = _generation_number(
+        parsed, "cfg_audio", engine.A2A_MIN_CFG_AUDIO, engine.A2A_MAX_CFG_AUDIO
+    )
+    cfg_role = _generation_number(
+        parsed, "cfg_role", engine.A2A_MIN_CFG_ROLE, engine.A2A_MAX_CFG_ROLE
+    )
+    temperature = _generation_number(parsed, "temperature", 0.05, 3.0)
+
+    worker = ensure_render_worker("mrt3_base")
+    async with worker.render_lock:
+        if not worker.process.is_alive():
+            discard_render_worker(worker)
+            raise HTTPException(status_code=502, detail="mrt3 render engine died")
+        try:
+            await asyncio.to_thread(worker.await_ready)
+        except (queue.Empty, RuntimeError):
+            discard_render_worker(worker)
+            raise HTTPException(
+                status_code=502, detail="mrt3 render engine failed to start"
+            ) from None
+        with contextlib.suppress(queue.Empty):
+            while True:
+                worker.clip_queue.get_nowait()
+        request_id = f"a2a-{time.monotonic_ns()}"
+        worker.send(
+            {
+                "type": "render_a2a",
+                "id": request_id,
+                "prompts": worker_prompts,
+                "seconds": float(seconds),
+                "role": role,
+                "input_pcm": input_pcm,
+                "prefix_pcm": prefix_pcm,
+                "include_prefix": include_prefix,
+                "cfg_musiccoca": cfg_musiccoca,
+                "cfg_audio": cfg_audio,
+                "cfg_role": cfg_role,
+                "temperature": temperature,
+            }
+        )
+        try:
+            result_id, result = await asyncio.to_thread(
+                worker.clip_queue.get, True, render_timeout_for(float(seconds))
+            )
+        except queue.Empty:
+            discard_render_worker(worker)
+            raise HTTPException(
+                status_code=502, detail="mrt3 render timed out"
+            ) from None
+    if result_id != request_id:
+        raise HTTPException(status_code=502, detail="mrt3 render answered out of turn")
+    if "error" in result:
+        raise HTTPException(status_code=502, detail=result["error"])
+    return Response(
+        content=float32_wav(result["pcm"], engine.SAMPLE_RATE, engine.CHANNELS),
+        media_type="audio/wav",
+    )
 
 
 @app.get("/api/models")

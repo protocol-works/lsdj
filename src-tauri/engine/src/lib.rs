@@ -51,7 +51,10 @@ pub use loops::{
     GENERATED_LOOP_MIN_SECONDS, LOOP_SLOT_COUNT, MIN_LOOP_SECONDS, MIN_STYLE_SAMPLE_SECONDS,
     STYLE_SAMPLE_SECONDS,
 };
-pub use playback::{LoopRegion, TrackStatus};
+pub use playback::{
+    LoopRegion, PlySpec, SliceStep, StemBus, TrackStatus, MAX_PLIES, MAX_PLY_GAIN,
+    MAX_SLICE_STEPS, SLICE_FADE_FRAMES, STEM_BUS_COUNT,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod device;
@@ -223,6 +226,9 @@ pub struct Engine {
     /// `render_inner` pushes every rendered pre-EQ/FX stereo frame of the opposite
     /// deck (`1 - d`) into it wait-free so deck `d`'s MRT3 sidecar accompanies it.
     a2a_taps: Vec<Option<rtrb::Producer<f32>>>,
+    /// Sticky per-deck DJ stem kills (`[drums, bass, other, vocals]`) preserved
+    /// across track loads as well as queued seam swaps.
+    stem_kills: [[bool; STEM_BUS_COUNT]; DECK_COUNT],
     graph: MixGraph,
     telemetry: Arc<Telemetry>,
 }
@@ -238,6 +244,7 @@ impl Engine {
             loops: (0..DECK_COUNT).map(|_| LoopBank::new()).collect(),
             audition: None,
             a2a_taps: (0..DECK_COUNT).map(|_| None).collect(),
+            stem_kills: [[false; STEM_BUS_COUNT]; DECK_COUNT],
             graph: MixGraph::new(),
             telemetry: Arc::new(Telemetry::new()),
         }
@@ -421,11 +428,16 @@ impl Engine {
     /// (it sounds until explicitly stopped). Never touches the master. Non-RT (the
     /// buffer allocation lands here, off the render thread — `render` only reads).
     pub fn audition_play(&mut self, samples: Vec<f32>) {
-        let mut source = BufferSource::new(samples);
+        self.audition_play_stack(vec![PlySpec::full_mix(samples)]);
+    }
+
+    /// Audition a multi-ply stem stack @ 48 k into the HEADPHONE/cue feed
+    /// (ADR-0027), looping the whole window until [`Engine::audition_stop`].
+    /// Non-RT.
+    pub fn audition_play_stack(&mut self, plies: Vec<PlySpec>) {
+        let mut source = BufferSource::new_stack(plies);
         source.play();
         let len = source.status().duration_frames;
-        // Loop the whole buffer so the preview keeps sounding; a near-empty buffer
-        // can't install a region (then it just plays out once and goes silent).
         if len > 0 {
             source.set_loop(0, len);
         }
@@ -456,8 +468,34 @@ impl Engine {
     /// # Panics
     /// Panics if `deck_index >= DECK_COUNT` (a caller programming error).
     pub fn load_track(&mut self, deck_index: usize, samples: Vec<f32>) {
+        self.load_track_stack(deck_index, vec![PlySpec::full_mix(samples)], false);
+    }
+
+    /// Load a multi-ply stem/layer stack onto a deck, switching it to Playback mode
+    /// and parking its live ring (ADR-0013), or — when `preserve_transport` is `true`
+    /// and the deck is already in Playback — replacing the active ply stack in-place
+    /// while keeping playhead, play/pause, rate, and loop intact. Re-applies the
+    /// deck's sticky [`StemBus`] kills. Non-RT.
+    ///
+    /// # Panics
+    /// Panics if `deck_index >= DECK_COUNT`.
+    pub fn load_track_stack(
+        &mut self,
+        deck_index: usize,
+        plies: Vec<PlySpec>,
+        preserve_transport: bool,
+    ) {
         assert!(deck_index < DECK_COUNT, "deck index {deck_index} out of range");
-        let source = BufferSource::new(samples);
+        let kills = self.stem_kills[deck_index];
+        if preserve_transport {
+            if let Some(DeckSource::Playback(track)) = self.decks[deck_index].as_mut() {
+                track.replace_stack(plies);
+                track.set_stem_kills(kills);
+                return;
+            }
+        }
+        let mut source = BufferSource::new_stack(plies);
+        source.set_stem_kills(kills);
         match self.decks[deck_index].take() {
             // Park the live ring (kept, not destroyed) so `unload_track` restores
             // it. Its producer keeps feeding; the engine just stops draining it.
@@ -574,6 +612,90 @@ impl Engine {
         }
     }
 
+    /// Queue a multi-ply stem stack to take over the deck's track when its playhead
+    /// reaches `switch_at` (frames of the current track), entering the stack at
+    /// `start_frame`, optionally pre-attaching a non-destructive slice schedule for
+    /// the incoming node. Sticky deck stem kills carry across the seam automatically.
+    /// Non-RT.
+    ///
+    /// # Panics
+    /// Panics if `deck_index >= DECK_COUNT`.
+    pub fn queue_track_stack(
+        &mut self,
+        deck_index: usize,
+        plies: Vec<PlySpec>,
+        start_frame: f64,
+        switch_at: u64,
+        incoming_slices: Option<(Option<usize>, u64, &[SliceStep])>,
+    ) {
+        if let Some(track) = self.track_mut(deck_index) {
+            track.queue_stack_with_slices(plies, start_frame, switch_at, incoming_slices);
+        }
+    }
+
+    /// Adjust one ply's linear gain (`0.0..=MAX_PLY_GAIN`) and per-node mute flag
+    /// live on a Playback deck. A no-op off Playback or if `ply_index` is out of
+    /// range. Non-RT.
+    ///
+    /// # Panics
+    /// Panics if `deck_index >= DECK_COUNT`.
+    pub fn set_ply_mix(&mut self, deck_index: usize, ply_index: usize, gain: f32, muted: bool) {
+        if let Some(track) = self.track_mut(deck_index) {
+            track.set_ply_mix(ply_index, gain, muted);
+        }
+    }
+
+    /// Set all four sticky DJ stem kills (`[drums, bass, other, vocals]`) for a
+    /// deck. Stored on the engine as well as any active [`BufferSource`] so kills
+    /// persist across both seam swaps and track loads. Non-RT.
+    ///
+    /// # Panics
+    /// Panics if `deck_index >= DECK_COUNT`.
+    pub fn set_stem_kills(&mut self, deck_index: usize, kills: [bool; STEM_BUS_COUNT]) {
+        assert!(deck_index < DECK_COUNT, "deck index {deck_index} out of range");
+        self.stem_kills[deck_index] = kills;
+        if let Some(track) = self.track_mut(deck_index) {
+            track.set_stem_kills(kills);
+        }
+    }
+
+    /// Read a deck's sticky DJ stem kills (`[drums, bass, other, vocals]`).
+    ///
+    /// # Panics
+    /// Panics if `deck_index >= DECK_COUNT`.
+    pub fn stem_kills(&self, deck_index: usize) -> [bool; STEM_BUS_COUNT] {
+        assert!(deck_index < DECK_COUNT, "deck index {deck_index} out of range");
+        self.stem_kills[deck_index]
+    }
+
+    /// Install a non-destructive chop/slice grid on a Playback deck (`target_ply:
+    /// None` = stack-wide, `Some(i)` = ply `i` only). Passing empty `steps` clears
+    /// the grid. Non-RT.
+    ///
+    /// # Panics
+    /// Panics if `deck_index >= DECK_COUNT`.
+    pub fn set_track_slices(
+        &mut self,
+        deck_index: usize,
+        target_ply: Option<usize>,
+        window_start_frame: u64,
+        steps: &[SliceStep],
+    ) {
+        if let Some(track) = self.track_mut(deck_index) {
+            track.set_slices(target_ply, window_start_frame, steps);
+        }
+    }
+
+    /// Clear any active chop/slice grid on a Playback deck. Non-RT.
+    ///
+    /// # Panics
+    /// Panics if `deck_index >= DECK_COUNT`.
+    pub fn clear_track_slices(&mut self, deck_index: usize) {
+        if let Some(track) = self.track_mut(deck_index) {
+            track.clear_slices();
+        }
+    }
+
     /// Drop the deck's queued clip. A no-op off Playback.
     ///
     /// # Panics
@@ -590,7 +712,7 @@ impl Engine {
     pub fn drop_retired(&mut self) {
         for source in self.decks.iter_mut() {
             if let Some(DeckSource::Playback(track)) = source {
-                drop(track.take_retired());
+                while track.take_retired().is_some() {}
             }
         }
     }

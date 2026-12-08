@@ -233,4 +233,36 @@ describe('LoomMixer core', () => {
       screen.getByTestId('scope'),
     )
   })
+
+  it('toggles sticky DJ stem kills and triggers live MRT3 print buttons', () => {
+    const onToggleStemKill = vi.fn()
+    const onToggleLive = vi.fn()
+    const onPrint = vi.fn()
+    render(
+      <LoomMixer
+        {...makeProps({
+          decks: {
+            a: makeDeck({
+              stemKills: [false, true, false, false],
+              onToggleStemKill,
+              liveMrt3: { active: true, onToggle: onToggleLive, onPrint },
+            }),
+            b: makeDeck(),
+          },
+        })}
+      />,
+    )
+    const panel = deckPanel('a')
+    const bassKill = within(panel).getByRole('button', {
+      name: /Toggle Bass stem kill on deck A/,
+    })
+    expect(bassKill).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(bassKill)
+    expect(onToggleStemKill).toHaveBeenCalledWith(1)
+
+    fireEvent.click(within(panel).getByRole('button', { name: 'Print 8b' }))
+    expect(onPrint).toHaveBeenCalledWith(8)
+    fireEvent.click(within(panel).getByRole('button', { name: 'Print 16b' }))
+    expect(onPrint).toHaveBeenCalledWith(16)
+  })
 })

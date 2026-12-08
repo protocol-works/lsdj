@@ -7,8 +7,13 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { invoke } from '../audio/nativeEngine'
-import { postSa3Generate, postSa3GenerateWithSource } from '../generation/client'
+import {
+  postLoomA2a,
+  postSa3Generate,
+  postSa3GenerateWithSource,
+} from '../generation/client'
 import { saveGeneratedSong } from '../generation/library'
+import { loomSubmixClip } from './loomLibrary'
 import type { RenderProgress } from './LoomView'
 import { nodeById, type Loom, type LoomAction } from './loomState'
 import { createRenderQueue, type RenderQueue } from './renderQueue'
@@ -27,9 +32,12 @@ export function useRenderQueue(loom: Loom, act: (action: LoomAction) => void) {
         return next
       })
     queueRef.current ??= createRenderQueue({
-      sourceClip: (file, start, end) => invoke<ArrayBuffer>('song_source_clip', { name: file, start, end }),
+      sourceClip: (file, start, end) =>
+        invoke<ArrayBuffer>('song_source_clip', { name: file, start, end }),
+      submixClip: loomSubmixClip,
       generate: postSa3Generate,
       generateWithSource: postSa3GenerateWithSource,
+      generateA2a: postLoomA2a,
       save: saveGeneratedSong,
       onDone: (id, file, durationSeconds) => {
         clearProgress(id)

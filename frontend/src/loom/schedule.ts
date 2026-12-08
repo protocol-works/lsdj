@@ -5,7 +5,7 @@
  * off the end of its clip while a tie renders, fails or is still to come. */
 
 import type { DeckId } from '../audio/types'
-import { kids, nodeById, type LoomNode, type LoomState } from './loomState'
+import { kids, nodeById, nodeHasAudio, type LoomNode, type LoomState } from './loomState'
 import {
   barsToSeam,
   holdRegion,
@@ -76,11 +76,11 @@ export function planDeck(state: LoomState, deck: DeckId, userLoop: Region | null
   const hold = holdRegion(node)
   const next = nextNode(state, deck, node)
   // A tie still rendering (or failed, or missing) holds: it goes once ready.
-  if (next?.status !== 'ready' || !next.file) return { kind: 'hold', loop: hold }
+  if (next?.status !== 'ready' || !nodeHasAudio(next)) return { kind: 'hold', loop: hold }
   return {
     kind: 'queue',
     nodeId: next.id,
-    file: next.file,
+    file: next.file ?? next.plies?.[0]?.file ?? '',
     startSeconds: nodeStartSeconds(next),
     switchAt: nodeEndSeconds(node),
     loop: hold,

@@ -699,3 +699,44 @@ def test_render_clip_reuses_the_text_embed_cache():
     engine.render_clip("air horn", 1.0)
     engine.render_clip("air horn", 1.0)
     assert calls == ["air horn"]
+
+
+def test_embed_weighted_prompts_blends_text_and_audio_and_morphs_across_steps():
+    engine, embed_calls, _ = make_a2a_engine(
+        {
+            "acid 303": np.array([1.0, 0.0], dtype=np.float32),
+            "dub chords": np.array([0.0, 1.0], dtype=np.float32),
+        }
+    )
+    # Static blend (no end_weight difference) returns 1 unit-norm vector.
+    static = engine.embed_weighted_prompts(
+        [
+            {"kind": "text", "text": "acid 303", "weight": 1.0},
+            {"kind": "text", "text": "dub chords", "weight": 1.0},
+        ],
+        num_steps=4,
+    )
+    assert len(static) == 1
+    np.testing.assert_allclose(
+        static[0], np.array([np.sqrt(0.5), np.sqrt(0.5)]), atol=1e-5
+    )
+    assert ("acid 303", True) in embed_calls
+
+    # Morphing Bar 1 -> Bar N interpolates weights across num_steps and L2-normalizes.
+    audio_pcm = np.ones((1920, 2), dtype="<f4").tobytes()
+    engine._system.embed_style = lambda x, use_mapper=False: (
+        np.array([0.0, 1.0], dtype=np.float32)
+        if not isinstance(x, str)
+        else np.array([1.0, 0.0], dtype=np.float32)
+    )
+    morphed = engine.embed_weighted_prompts(
+        [
+            {"kind": "text", "text": "acid 303", "weight": 1.0, "end_weight": 0.0},
+            {"kind": "audio", "pcm": audio_pcm, "weight": 0.0, "end_weight": 1.0},
+        ],
+        num_steps=3,
+    )
+    assert len(morphed) == 3
+    np.testing.assert_allclose(morphed[0], [1.0, 0.0], atol=1e-5)
+    np.testing.assert_allclose(morphed[1], [np.sqrt(0.5), np.sqrt(0.5)], atol=1e-5)
+    np.testing.assert_allclose(morphed[2], [0.0, 1.0], atol=1e-5)

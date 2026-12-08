@@ -790,6 +790,9 @@ pub struct DeckSnap {
     /// translator (the state's origin); the webview's copy projects it for
     /// the cross-deck jog steering until Phase D consolidates.
     pub shift_held: bool,
+    /// Sticky DJ stem kills (`[drums, bass, other, vocals]`) for multi-ply
+    /// playback stacks. Persists across node seam swaps and track loads.
+    pub stem_kills: [bool; lsdj_engine::STEM_BUS_COUNT],
 }
 
 impl Default for DeckSnap {
@@ -830,6 +833,7 @@ impl Default for DeckSnap {
             worker_died: false,
             switching_model: false,
             shift_held: false,
+            stem_kills: [false; lsdj_engine::STEM_BUS_COUNT],
         }
     }
 }
@@ -928,6 +932,12 @@ impl InterfaceState {
     pub fn set_trim(&mut self, deck: usize, db: f32) {
         if let Some(d) = self.deck_mut(deck) {
             d.trim_db = db;
+        }
+    }
+
+    pub fn set_stem_kills(&mut self, deck: usize, kills: [bool; lsdj_engine::STEM_BUS_COUNT]) {
+        if let Some(d) = self.deck_mut(deck) {
+            d.stem_kills = kills;
         }
     }
 
@@ -1443,6 +1453,10 @@ impl InterfaceStore {
 
     pub fn set_trim(&self, deck: usize, db: f32) {
         self.mutate(|s| s.set_trim(deck, db));
+    }
+
+    pub fn set_stem_kills(&self, deck: usize, kills: [bool; lsdj_engine::STEM_BUS_COUNT]) {
+        self.mutate(|s| s.set_stem_kills(deck, kills));
     }
 
     pub fn set_cue(&self, deck: usize, on: bool) {

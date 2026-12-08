@@ -177,6 +177,40 @@
   gap: 4px;
 }
 
+.loom-mixer__live-mrt3 {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.loom-mixer__stems {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.loom-mixer__stems-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+}
+
+.loom-mixer__stems-grid .ui-button {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 var(--space-1);
+  font: 700 var(--text-xs) var(--font-mono);
+}
+
+.loom-mixer__stems-grid .ui-button--lit {
+  background: var(--loom-mixer-deck);
+  color: var(--color-on-accent);
+  border-color: transparent;
+}
+
 .loom-mixer__strip .ui-segmented__option {
   min-width: 0;
   padding: 6px 7px;

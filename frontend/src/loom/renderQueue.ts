@@ -6,7 +6,12 @@
  * `onError`. */
 
 import { GENERATE_PROMPT_MAX_LENGTH } from '../deck/useDeck'
-import type { postSa3Generate, postSa3GenerateWithSource } from '../generation/client'
+import type {
+  LoomA2aPromptWire,
+  postLoomA2a,
+  postSa3Generate,
+  postSa3GenerateWithSource,
+} from '../generation/client'
 import type { saveGeneratedSong } from '../generation/library'
 import {
   APG_DEFAULT,
@@ -18,7 +23,14 @@ import {
   type TrackGenerationRequest,
 } from '../generation/songGeneration'
 import { randomSongTitle } from '../media/songTitle'
-import type { LoomNode } from './loomState'
+import type { loomSubmixClip } from './loomLibrary'
+import {
+  hasMultiPlyOrSlices,
+  nodeHasAudio,
+  toPlyLoadSpecs,
+  type LoomNode,
+  type PromptChip,
+} from './loomState'
 import { barSeconds, nodeEndSeconds, renderEta, TAIL_BARS } from './timing'
 
 /** `take` (1-based) names the song `… · take k` when a weave asked for several. */
@@ -27,8 +39,10 @@ export type RenderJob = { nodeId: string; node: LoomNode; parent: LoomNode | nul
 export type RenderQueueDeps = {
   /** `invoke('song_source_clip', { name, start, end })`: 44.1 kHz 16-bit WAV. */
   sourceClip: (file: string, start: number, end: number) => Promise<ArrayBuffer>
+  submixClip?: typeof loomSubmixClip
   generate: typeof postSa3Generate
   generateWithSource: typeof postSa3GenerateWithSource
+  generateA2a?: typeof postLoomA2a
   save: typeof saveGeneratedSong
   onDone: (nodeId: string, file: string, durationSeconds: number) => void
   onError: (nodeId: string, message: string) => void
@@ -78,11 +92,95 @@ export function wavDurationSeconds(wav: ArrayBuffer): number | null {
   return null
 }
 
+export async function buildWirePromptsForA2a(
+  chips: PromptChip[] | undefined,
+  fallbackText: string,
+  bpm: number,
+  morph: boolean | undefined,
+  submix?: typeof loomSubmixClip,
+): Promise<{ prompts: LoomA2aPromptWire[]; promptAudio: Record<string, ArrayBuffer> }> {
+  const promptAudio: Record<string, ArrayBuffer> = {}
+  const list: PromptChip[] =
+    chips && chips.length > 0
+      ? chips
+      : [{ id: 'p0', kind: 'text', text: fallbackText, weight: 1 }]
+  const prompts: LoomA2aPromptWire[] = []
+  for (let i = 0; i < list.length; i++) {
+    const chip = list[i]
+    const endWeight = morph && chip.endWeight !== undefined ? chip.endWeight : undefined
+    if (chip.kind === 'audio' && chip.audioSource && submix) {
+      const partName = `prompt_audio_${i}`
+      const start = chip.audioSource.startSeconds ?? 0
+      const end = chip.audioSource.endSeconds ?? start + 8
+      promptAudio[partName] = await submix(
+        [{ source: { kind: chip.audioSource.kind, name: chip.audioSource.name }, bus: null, gain: 1, muted: false }],
+        start,
+        end,
+        48000,
+      )
+      prompts.push({
+        kind: 'audio',
+        text: chip.text,
+        audioPart: partName,
+        weight: chip.weight,
+        ...(endWeight !== undefined ? { endWeight } : {}),
+      })
+    } else {
+      prompts.push({
+        kind: 'text',
+        text: `${chip.text.trim().slice(0, GENERATE_PROMPT_MAX_LENGTH)}, ${Math.round(bpm)} BPM`,
+        weight: chip.weight,
+        ...(endWeight !== undefined ? { endWeight } : {}),
+      })
+    }
+  }
+  return { prompts, promptAudio }
+}
+
 async function render(job: RenderJob, deps: RenderQueueDeps) {
   const { node, parent } = job
   const bar = barSeconds(node.bpm)
   const body = node.bars * bar
   const prompt = `${node.prompt.trim().slice(0, GENERATE_PROMPT_MAX_LENGTH)}, ${Math.round(node.bpm)} BPM`
+
+  if (node.engine === 'mrt3') {
+    if (!deps.generateA2a) throw new Error('MRT3 render queue client is not configured')
+    const { prompts, promptAudio } = await buildWirePromptsForA2a(
+      node.prompts,
+      node.prompt,
+      node.bpm,
+      node.morphPrompts,
+      deps.submixClip,
+    )
+    let prefixAudio: ArrayBuffer | undefined
+    if (parent !== null) {
+      if (!nodeHasAudio(parent)) throw new Error('the parent has not rendered yet')
+      const end = nodeEndSeconds(parent)
+      const start = Math.max(0, end - TAIL_BARS * bar)
+      prefixAudio = deps.submixClip
+        ? await deps.submixClip(toPlyLoadSpecs(parent), start, end, 48000)
+        : parent.file
+          ? await deps.sourceClip(parent.file, start, end)
+          : undefined
+    }
+    const wav = await deps.generateA2a(
+      { seconds: body, prompts, includePrefix: true },
+      { prefixAudio, promptAudio },
+    )
+    const durationSeconds = wavDurationSeconds(wav)
+    if (durationSeconds === null) throw new Error('the render is not a readable WAV')
+    const entry = await deps.save(
+      {
+        title: songTitle(node.prompt, job.take),
+        prompt,
+        model: 'magenta',
+        recipe: { version: 1, engine: 'magenta', prompt, seconds: body, loras: [] },
+      },
+      wav,
+    )
+    return { file: entry.file, durationSeconds }
+  }
+
   const { cfg, apg, negativePrompt } = node.sa3
   // apg and Avoid need cfg ≠ 1, so guidance carries them only when switched on.
   const steering: Sa3SteeringDraft = {
@@ -92,23 +190,49 @@ async function render(job: RenderJob, deps: RenderQueueDeps) {
     apg: apg ?? APG_DEFAULT,
     seed: { mode: 'fixed', value: String(node.seed) },
   }
-  const build = (seconds: number) =>
-    buildSongGeneration('advanced', 'track', prompt, seconds, node.loras, steering)
+  const textPrompts =
+    node.prompts && node.prompts.filter((c) => c.kind === 'text' && c.text.trim()).length > 1
+      ? node.prompts
+          .filter((c) => c.kind === 'text' && c.text.trim())
+          .map((c) => ({
+            text: `${c.text.trim().slice(0, GENERATE_PROMPT_MAX_LENGTH)}, ${Math.round(node.bpm)} BPM`,
+            weight: c.weight,
+          }))
+      : undefined
+  const build = (seconds: number) => {
+    const built = buildSongGeneration(
+      'advanced',
+      'track',
+      prompt,
+      seconds,
+      node.loras,
+      steering,
+    )
+    if (textPrompts) {
+      ;(built.request as TrackGenerationRequest).prompts = textPrompts
+    }
+    return built
+  }
 
   let generation = build(body)
   let wav: ArrayBuffer
   if (parent === null) {
     wav = await deps.generate(generation.request as TrackGenerationRequest)
   } else {
-    if (!parent.file) throw new Error('the parent has not rendered yet')
+    if (!nodeHasAudio(parent)) throw new Error('the parent has not rendered yet')
     const end = nodeEndSeconds(parent)
     const start = Math.max(0, end - TAIL_BARS * bar)
-    const clip = await deps.sourceClip(parent.file, start, end)
+    const clip =
+      hasMultiPlyOrSlices(parent) && deps.submixClip
+        ? await deps.submixClip(toPlyLoadSpecs(parent), start, end, 44100)
+        : parent.file
+          ? await deps.sourceClip(parent.file, start, end)
+          : await deps.submixClip!(toPlyLoadSpecs(parent), start, end, 44100)
     const tail = clipSeconds(clip)
     const sourced = withSource(
       build(tail + body),
       {
-        file: parent.file,
+        file: parent.file ?? parent.plies?.[0]?.file ?? 'submix.wav',
         title: '',
         mode: 'continue',
         start: String(start),

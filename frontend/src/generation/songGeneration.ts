@@ -48,6 +48,7 @@ export type SongGenerationRecipeV1 = {
 
 export type TrackGenerationRequest = {
   prompt: string
+  prompts?: { text: string; weight: number }[]
   seconds: number
   kind: 'track'
   loras?: LoraChoice[]

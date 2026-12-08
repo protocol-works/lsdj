@@ -415,3 +415,246 @@ describe('LoomView visuals', () => {
     expect(container.querySelectorAll('.loom__sap')).toHaveLength(edges.length - ghosts.length)
   })
 })
+
+describe('LoomView timelines and ply stacks', () => {
+  it('renders parallel timeline lanes, renames a lane, and weaves into that lane', () => {
+    const state = reduce(seedState(), {
+      type: 'add_timeline',
+      id: 'tl-2',
+      name: 'Vocals Lane',
+      bpm: 128,
+    })
+    const onAddTimeline = vi.fn()
+    const onRenameTimeline = vi.fn()
+    const { props } = renderView({
+      state,
+      onAddTimeline,
+      onRenameTimeline,
+    })
+    fireEvent.click(screen.getByRole('button', { name: '+ timeline' }))
+    expect(onAddTimeline).toHaveBeenCalledTimes(1)
+
+    expect(screen.getByText('128 bpm')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Vocals Lane' }))
+    const input = screen.getByRole('textbox', { name: 'Timeline name' })
+    fireEvent.change(input, { target: { value: 'Acapella Lane' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onRenameTimeline).toHaveBeenCalledWith('tl-2', 'Acapella Lane')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Weave in Vocals Lane' }))
+    const dialog = within(screen.getByRole('dialog', { name: 'Weave' }))
+    fireEvent.change(dialog.getByRole('textbox', { name: 'Prompt' }), {
+      target: { value: 'soulful vocal hook' },
+    })
+    fireEvent.click(dialog.getByRole('button', { name: 'Weave ×3' }))
+    expect(props.onWeave).toHaveBeenCalledWith(
+      null,
+      expect.objectContaining({ prompt: 'soulful vocal hook' }),
+      'tl-2',
+    )
+  })
+
+  it('expands a node ply stack, controls mute/solo/gain/takes/stem separation/fork, and drops a ply onto another node', () => {
+    const state = reduce(
+      seedState(),
+      {
+        type: 'separate_stems_done',
+        id: 'n2',
+        plies: [
+          {
+            id: 'p-drums-1',
+            kind: 'ply',
+            file: 'drums1.wav',
+            label: 'drums',
+            role: 'drums',
+            bus: 'drums',
+            gain: 1,
+            muted: true,
+            takeGroup: 'tg-drums',
+          },
+          {
+            id: 'p-drums-2',
+            kind: 'ply',
+            file: 'drums2.wav',
+            label: 'drums',
+            role: 'drums',
+            bus: 'drums',
+            gain: 1,
+            muted: false,
+            takeGroup: 'tg-drums',
+          },
+          {
+            id: 'p-bass',
+            kind: 'ply',
+            file: 'bass.wav',
+            label: 'bass',
+            role: 'bass',
+            bus: 'bass',
+            gain: 1,
+            muted: false,
+          },
+        ],
+      },
+      { type: 'toggle_expand', id: 'n2', expanded: true },
+    )
+    const onToggleExpand = vi.fn()
+    const onSetPlyMix = vi.fn()
+    const onActivatePlyTake = vi.fn()
+    const onSeparateStems = vi.fn()
+    const onFork = vi.fn()
+    const onDropPly = vi.fn()
+    renderView({
+      state,
+      onToggleExpand,
+      onSetPlyMix,
+      onActivatePlyTake,
+      onSeparateStems,
+      onFork,
+      onDropPly,
+    })
+
+    const n2 = nodeEl(PROMPTS.n2)
+    fireEvent.click(within(n2).getByRole('button', { name: '▾ 2 plies' }))
+    expect(onToggleExpand).toHaveBeenCalledWith('n2')
+
+    fireEvent.click(within(n2).getByRole('button', { name: 'T1' }))
+    expect(onActivatePlyTake).toHaveBeenCalledWith('n2', 'p-drums-1')
+
+    fireEvent.click(within(n2).getByRole('button', { name: 'Mute Bass ply' }))
+    expect(onSetPlyMix).toHaveBeenCalledWith('n2', 'p-bass', { muted: true })
+
+    fireEvent.click(within(n2).getByRole('button', { name: 'Solo Bass ply' }))
+    expect(onSetPlyMix).toHaveBeenCalledWith('n2', 'p-bass', { solo: true })
+
+    fireEvent.change(within(n2).getByLabelText('Bass gain'), { target: { value: '1.25' } })
+    expect(onSetPlyMix).toHaveBeenCalledWith('n2', 'p-bass', { gain: 1.25 })
+
+    fireEvent.change(within(n2).getByLabelText('Stem separation model'), {
+      target: { value: 'mel_roformer' },
+    })
+    fireEvent.click(within(n2).getByRole('button', { name: 'Separate stems' }))
+    expect(onSeparateStems).toHaveBeenCalledWith('n2', 'mel_roformer')
+
+    fireEvent.click(within(n2).getByRole('button', { name: 'Fork variation' }))
+    expect(onFork).toHaveBeenCalledWith('n2')
+
+    const bassChip = within(n2).getByText('Bass')
+    const setData = vi.fn()
+    fireEvent.dragStart(bassChip, { dataTransfer: { setData, effectAllowed: '' } })
+    expect(setData).toHaveBeenCalledWith(
+      'text/lsdj-ply',
+      JSON.stringify({ nodeId: 'n2', plyId: 'p-bass' }),
+    )
+
+    fireEvent.drop(nodeEl(PROMPTS.n5), {
+      dataTransfer: {
+        types: ['text/lsdj-ply'],
+        getData: (mime: string) =>
+          mime === 'text/lsdj-ply' ? JSON.stringify({ nodeId: 'n2', plyId: 'p-bass' }) : '',
+      },
+    })
+    expect(onDropPly).toHaveBeenCalledWith('n2', 'p-bass', 'n5')
+  })
+
+  it('supports weighted morphing prompts, Replace ply auto-excluding replaced stem, Inpaint, Bridge seam, Split, and Chop Grid', () => {
+    const state = reduce(
+      seedState(),
+      {
+        type: 'separate_stems_done',
+        id: 'n2',
+        plies: [
+          {
+            id: 'p-drums',
+            kind: 'ply',
+            file: 'drums.wav',
+            label: 'drums',
+            role: 'drums',
+            bus: 'drums',
+            gain: 1,
+            muted: false,
+          },
+          {
+            id: 'p-bass',
+            kind: 'ply',
+            file: 'bass.wav',
+            label: 'bass',
+            role: 'bass',
+            bus: 'bass',
+            gain: 1,
+            muted: false,
+          },
+        ],
+      },
+      { type: 'toggle_expand', id: 'n2', expanded: true },
+    )
+    const onRenderLayer = vi.fn()
+    const onInpaint = vi.fn()
+    const onSplit = vi.fn()
+    const onSetSlices = vi.fn()
+    renderView({
+      state,
+      onRenderLayer,
+      onInpaint,
+      onSplit,
+      onSetSlices,
+    })
+
+    const n2 = nodeEl(PROMPTS.n2)
+
+    // 1. Replace ply auto-excludes 'p-bass' from reference plies and blends weighted morphing prompts on MRT3
+    fireEvent.click(within(n2).getByRole('button', { name: /Replace Bass with a new A2A take/ }))
+    const replaceDialog = within(screen.getByRole('dialog', { name: 'Weave' }))
+    fireEvent.click(replaceDialog.getByRole('button', { name: '+ Blend' }))
+    fireEvent.change(replaceDialog.getByRole('textbox', { name: 'Prompt' }), {
+      target: { value: 'squelchy 303' },
+    })
+    fireEvent.change(replaceDialog.getByRole('textbox', { name: 'Prompt 2' }), {
+      target: { value: 'sub dub bass' },
+    })
+    fireEvent.click(replaceDialog.getByRole('switch', { name: 'Morph Bar 1 → Bar N' }))
+    fireEvent.click(replaceDialog.getByRole('button', { name: 'Render layer' }))
+    expect(onRenderLayer).toHaveBeenCalledWith(
+      { mode: 'replace_ply', nodeId: 'n2', targetPlyId: 'p-bass' },
+      expect.objectContaining({
+        engine: 'mrt3',
+        role: 'bass',
+        refPlyIds: ['p-drums'],
+        morphPrompts: true,
+      }),
+    )
+
+    // 2. Shift-click node waveform -> Inpaint bars range
+    const wave = n2.querySelector('.loom-node__wave') as SVGSVGElement
+    vi.spyOn(wave, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 160, 24))
+    fireEvent.click(wave, { clientX: 40, shiftKey: true })
+    fireEvent.click(within(n2).getByRole('button', { name: /Inpaint bars 5–6/ }))
+    const inpaintDialog = within(screen.getByRole('dialog', { name: 'Weave' }))
+    fireEvent.click(inpaintDialog.getByRole('button', { name: 'Inpaint' }))
+    expect(onInpaint).toHaveBeenCalledWith(
+      { mode: 'inpaint', nodeId: 'n2', startBar: 4, endBar: 6, targetPlyId: null },
+      expect.objectContaining({ bars: 2 }),
+    )
+
+    // 3. Clickable Parent -> Child seam dot -> Bridge seam
+    const seamButtons = screen.getAllByRole('button', {
+      name: /Bridge seam between parent and child/,
+    })
+    fireEvent.click(seamButtons[0])
+    const bridgeDialog = within(screen.getByRole('dialog', { name: 'Weave' }))
+    fireEvent.click(bridgeDialog.getByRole('button', { name: 'Bridge seam' }))
+    expect(onInpaint).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: 'bridge_seam' }),
+      expect.objectContaining({ bars: 4 }),
+    )
+
+    // 4. Split & Chop Grid
+    fireEvent.click(within(n2).getByRole('button', { name: '✂ Split' }))
+    expect(onSplit).toHaveBeenCalledWith('n2', undefined)
+
+    fireEvent.click(within(n2).getByRole('button', { name: 'Chop' }))
+    expect(onSetSlices).toHaveBeenCalledWith(
+      'n2',
+      expect.objectContaining({ gridBars: 1, targetPlyId: null }),
+    )
+  })
+})

@@ -1,6 +1,11 @@
 version = 1
 revision = 3
 requires-python = ">=3.13"
+resolution-markers = [
+    "sys_platform == 'darwin'",
+    "sys_platform == 'linux'",
+    "sys_platform != 'darwin' and sys_platform != 'linux'",
+]
 
 [[package]]
 name = "absl-py"
@@ -837,6 +842,7 @@ source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "magenta-rt", extra = ["mlx"] },
+    { name = "mlx-audio-separator" },
     { name = "python-multipart" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -854,6 +860,7 @@ dev = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.136.3" },
     { name = "magenta-rt", extras = ["mlx"], specifier = ">=3.0.0" },
+    { name = "mlx-audio-separator", specifier = ">=0.1.18" },
     { name = "python-multipart", specifier = ">=0.0.32" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.49.0" },
 ]
@@ -872,7 +879,7 @@ name = "macholib"
 version = "1.16.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "altgraph" },
+    { name = "altgraph", marker = "sys_platform == 'darwin'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/10/2f/97589876ea967487978071c9042518d28b958d87b17dceb7cdc1d881f963/macholib-1.16.4.tar.gz", hash = "sha256:f408c93ab2e995cd2c46e34fe328b130404be143469e41bc366c807448979362", size = 59427, upload-time = "2025-11-22T08:28:38.373Z" }
 wheels = [
@@ -1014,6 +1021,53 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/6c/33/b96a2227060d86b34ba45784eaaa9cfed20e4c4d109aaf102f6fa013323b/mlx-0.32.1-cp314-cp314t-win_arm64.whl", hash = "sha256:6df099c6d37df71795af10786e7b720ea3c6d6d2b65c2ec70318277f864aefac", size = 635050, upload-time = "2026-08-18T02:46:08.137Z" },
 ]
 
+[package.optional-dependencies]
+cpu = [
+    { name = "mlx-cpu", marker = "sys_platform == 'linux'" },
+]
+
+[[package]]
+name = "mlx-audio-io"
+version = "1.3.24"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "mlx", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
+    { name = "mlx", extra = ["cpu"], marker = "sys_platform == 'linux'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/36/12/c338f0e83d3827650a746a211d2e7e0012789164419e0010affcf02cc128/mlx_audio_io-1.3.24.tar.gz", hash = "sha256:e7404707d090be8ea218b0b7de6ec90ea382e05be86f56e742c3cfd005a38ee1", size = 362829, upload-time = "2026-10-05T16:59:16.237Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0d/fc/00b5c2de7f90d9c21356b41d5adec3b4f86dfe34725f3b090d446d0b578c/mlx_audio_io-1.3.24-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:754bedf1b033c0e1973df68634bec996675c189528fc35e1c4bbf9acf2ff6e95", size = 344856, upload-time = "2026-10-05T16:59:13.086Z" },
+    { url = "https://files.pythonhosted.org/packages/4e/2c/b4e62457dcc6bdcc1f88bca136593a35c7b7b69952baeb0d51e137c0566a/mlx_audio_io-1.3.24-cp314-cp314-macosx_14_0_arm64.whl", hash = "sha256:e0e01c809ec3c8577cb2c109ef3b5d5dc067073dbc570b73d4a2892910971555", size = 345016, upload-time = "2026-10-05T16:59:14.728Z" },
+]
+
+[[package]]
+name = "mlx-audio-separator"
+version = "0.1.18"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "mlx" },
+    { name = "mlx-audio-io" },
+    { name = "mlx-spectro" },
+    { name = "numpy" },
+    { name = "packaging" },
+    { name = "pyyaml" },
+    { name = "requests" },
+    { name = "tqdm" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/bd/2d/704231929c2ebdcdc809f0f8086ab20f208ee51ee6f56223b3f315ad9dee/mlx_audio_separator-0.1.18.tar.gz", hash = "sha256:cda0e24b6474263d5ee05d89d558a1b0c4cb13908caff1d3f62cb36de7078613", size = 361396, upload-time = "2026-09-28T19:31:09.596Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7d/f7/cc2e80c652ee2c9382037e4080ebb2aa3bad5f6f69aa6f6f56be4bfbe633/mlx_audio_separator-0.1.18-py3-none-any.whl", hash = "sha256:e0b0284ef3e8d4c80cb9e6326e7264cba5ff6b1638091d4791b9c9e8fae12200", size = 361660, upload-time = "2026-09-28T19:31:07.83Z" },
+]
+
+[[package]]
+name = "mlx-cpu"
+version = "0.32.1"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/28/63/d31de504723bf61fd1cf22624298b26c2f5c43f8eb091237d03e5201361c/mlx_cpu-0.32.1-py3-none-manylinux_2_35_aarch64.whl", hash = "sha256:6a77f3019ea1eed0a5295997acd65fd2842115bacbf993cb1b4d7cef7f2bf0da", size = 8799070, upload-time = "2026-08-18T02:44:34.14Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/5c/9abc28c2351c733111d75445cc806c9f0ac738df750453ec6f416dcaaac2/mlx_cpu-0.32.1-py3-none-manylinux_2_35_x86_64.whl", hash = "sha256:d301e50233c89c4a4366f196400429fea7112d60b1ec07f8ceb0baae2600dce6", size = 10360160, upload-time = "2026-08-18T02:44:36.656Z" },
+]
+
 [[package]]
 name = "mlx-metal"
 version = "0.32.1"
@@ -1022,6 +1076,19 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/b9/5e/d16a440078ddcf76d08f8e0aae5f1704b819377079c0f019be7a340458e0/mlx_metal-0.32.1-py3-none-macosx_14_0_arm64.whl", hash = "sha256:3fbf7d3de783680e771818189bc734877c9b129ae91312338b5ede420cde44c9", size = 42418884, upload-time = "2026-08-18T02:45:29.583Z" },
     { url = "https://files.pythonhosted.org/packages/d0/68/67ac653814e7dd23a3d658209317b1390f2e8fbe128f02d64cdf579c65d6/mlx_metal-0.32.1-py3-none-macosx_15_0_arm64.whl", hash = "sha256:a02d5c672f5592b29a8aeb3c793919f83eeb32ad38e0c814c09fe6e632a147d3", size = 42411053, upload-time = "2026-08-18T02:45:32.737Z" },
     { url = "https://files.pythonhosted.org/packages/89/70/a0dee131f1a3698334f6571ac143672d6b9c8a90f7974087f3e5626aece4/mlx_metal-0.32.1-py3-none-macosx_26_0_arm64.whl", hash = "sha256:b23ebfeb70b34d64083beea22d3de7e0e680665306618524a2229d19bcfc98c1", size = 62283419, upload-time = "2026-08-18T02:45:36.469Z" },
+]
+
+[[package]]
+name = "mlx-spectro"
+version = "0.9.7"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "mlx" },
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/fe/f9/d76ac36dc855b2ff72b19f2759faadb8b64eedada386712190b8ccb87b89/mlx_spectro-0.9.7.tar.gz", hash = "sha256:c2a1100058f333af6a85f338f4f18116b5534497cbf041f643ff2bdd36d6fad0", size = 275669, upload-time = "2026-09-23T21:24:04.521Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b6/64/e2fdf3a3217d437184819870c96b199e78d6591aec00f3e272592e1d2f5a/mlx_spectro-0.9.7-py3-none-any.whl", hash = "sha256:06b907cbfac53a4f8c1a662233ce7dc3b0fdc0c8a44f08a3f68c2b93440ba3dc", size = 79928, upload-time = "2026-09-23T21:24:02.591Z" },
 ]
 
 [[package]]

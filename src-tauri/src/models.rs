@@ -31,6 +31,11 @@ use tauri::{AppHandle, Emitter};
 /// `discover_installed` finds any model folder, but only these can be downloaded.
 pub const INSTALLABLE_MODELS: &[&str] = &["mrt2_small", "mrt2_base", "mrt3_base"];
 
+/// Pure-MLX stem separation presets offered in the model manager (mirrors
+/// `stems.INSTALLABLE_STEM_MODELS`).
+pub const INSTALLABLE_STEM_MODELS: &[&str] =
+    &["htdemucs", "htdemucs_ft", "htdemucs_6s", "mel_roformer"];
+
 /// Whether `model` uses the MRT3 audio-to-audio system rather than MRT2.
 pub fn is_a2a_model(model: &str) -> bool {
     model == "mrt3_base" || model.starts_with("mrt3")
@@ -88,6 +93,17 @@ pub(crate) fn app_support_base() -> PathBuf {
 /// Magenta weights).
 fn sa3_app_home() -> PathBuf {
     app_support_base().join("stable-audio-3")
+}
+
+/// The app-owned root for pure-MLX stem separation weights (`$STEMS_HOME` or
+/// `~/Library/Application Support/LSDJ/stems`, mirroring `stems.stems_dir`).
+pub fn stems_dir() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("STEMS_HOME") {
+        if !override_dir.is_empty() {
+            return PathBuf::from(override_dir);
+        }
+    }
+    app_support_base().join("stems")
 }
 
 /// Decide the one-time migration: `Some((from, to))` when a prior install lives
@@ -468,9 +484,56 @@ pub struct ActiveInstall {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InstalledStemModel {
+    name: String,
+    size_bytes: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StemsStatus {
+    models_dir: String,
+    installable: Vec<&'static str>,
+    installed: Vec<InstalledStemModel>,
+}
+
+fn discover_installed_stems(root: &Path) -> Vec<InstalledStemModel> {
+    let mut out = Vec::new();
+    let ddir = root.join("demucs");
+    for &id in &["htdemucs", "htdemucs_ft", "htdemucs_6s"] {
+        let st = ddir.join(format!("{id}.safetensors"));
+        let cfg = ddir.join(format!("{id}_config.json"));
+        if st.is_file() && cfg.is_file() {
+            let size = std::fs::metadata(&st).map_or(0, |m| m.len())
+                + std::fs::metadata(&cfg).map_or(0, |m| m.len());
+            out.push(InstalledStemModel {
+                name: id.to_string(),
+                size_bytes: size,
+            });
+        }
+    }
+    let rdir = root
+        .join("roformer")
+        .join("mel-roformer-zfturbo-vocals-v1-mlx");
+    let rst = rdir.join("model.safetensors");
+    let rcfg = rdir.join("config.json");
+    if rst.is_file() && rcfg.is_file() {
+        let size = std::fs::metadata(&rst).map_or(0, |m| m.len())
+            + std::fs::metadata(&rcfg).map_or(0, |m| m.len());
+        out.push(InstalledStemModel {
+            name: "mel_roformer".to_string(),
+            size_bytes: size,
+        });
+    }
+    out
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelStatus {
     magenta: MagentaStatus,
     sa3: Sa3Status,
+    stems: StemsStatus,
     /// The installed SA3 LoRA adapters (issue #66), listed with the models so
     /// the manager drawer and the generate pickers share one snapshot.
     loras: Vec<crate::loras::LoraInfo>,
@@ -503,6 +566,8 @@ fn status(active: Option<(Family, String)>) -> ModelStatus {
     let installed_source = sa3_checkout.as_ref().and_then(|c| read_source_stamp(c));
     let update_available =
         sa3_update_available(installed_source.as_ref(), &pinned, sa3_state != SA3_MISSING);
+    let stems_root = stems_dir();
+    let installed_stems = discover_installed_stems(&stems_root);
     ModelStatus {
         magenta: MagentaStatus {
             models_dir: models_dir.to_string_lossy().into_owned(),
@@ -517,6 +582,11 @@ fn status(active: Option<(Family, String)>) -> ModelStatus {
             installed_source,
             pinned_source: pinned,
             update_available,
+        },
+        stems: StemsStatus {
+            models_dir: stems_root.to_string_lossy().into_owned(),
+            installable: INSTALLABLE_STEM_MODELS.to_vec(),
+            installed: installed_stems,
         },
         loras: crate::loras::discover(&crate::loras::loras_dir()),
         installing: active.map(|(family, name)| ActiveInstall {
@@ -535,6 +605,7 @@ fn status(active: Option<(Family, String)>) -> ModelStatus {
 pub enum Family {
     Magenta,
     Sa3,
+    Stems,
     /// SA3 LoRA adapters (issue #66) — same progress/changed channels, its own
     /// import commands (an adapter needs a source + optional base, not a name).
     Lora,
@@ -659,6 +730,16 @@ impl InstallManager {
             Family::Sa3 => self.start(app, family, String::new(), move |progress, shared| {
                 install_sa3(progress, shared, update)
             }),
+            Family::Stems => {
+                let name = name.ok_or("a stem model name is required")?;
+                if !INSTALLABLE_STEM_MODELS.contains(&name.as_str()) {
+                    return Err(format!("unknown stem model '{name}'"));
+                }
+                let model = name.clone();
+                self.start(app, family, name, move |progress, shared| {
+                    install_stem_model(progress, shared, &model)
+                })
+            }
             Family::Lora => Err("adapters are installed via install_lora".into()),
         }
     }
@@ -871,6 +952,17 @@ fn install_magenta(progress: &Progress, shared: &InstallShared, name: &str) -> R
     run_download(progress, shared, cmd)
 }
 
+fn install_stem_model(
+    progress: &Progress,
+    shared: &InstallShared,
+    name: &str,
+) -> Result<(), String> {
+    progress("download", None, None);
+    let mut cmd = crate::sidecar::sidecar_base_command().map_err(|e| e.to_string())?;
+    cmd.args(["--download-stem-model", name]);
+    run_download(progress, shared, cmd)
+}
+
 /// Spawn the download tooling and map its JSON progress contract onto the sink.
 /// Takes the fully-built command so the spawn+parse path is testable against a
 /// stub without mutating the process environment.
@@ -1044,6 +1136,7 @@ pub fn open_model_folder(app: AppHandle, family: Family) -> Result<(), String> {
     let dir = match family {
         Family::Magenta => magenta_models_dir(),
         Family::Sa3 => sa3_status().1.unwrap_or_else(sa3_app_home),
+        Family::Stems => stems_dir(),
         Family::Lora => crate::loras::loras_dir(),
     };
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create folder: {e}"))?;

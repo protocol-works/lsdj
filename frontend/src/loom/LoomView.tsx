@@ -14,10 +14,30 @@ import { useTranslation } from 'react-i18next'
 import type { DeckId } from '../audio/types'
 import { songDropTarget } from '../generation/library'
 import { Button } from '../ui/Button'
-import { fitPxPerBar, LAYOUT, layoutLoom, PX_DEFAULT, zoomAnchored, type NodeBox } from './layout'
-import { LoomNode, type NodeActions, type PeaksSource, type Peaks, type RenderProgress } from './LoomNode'
+import { TextField } from '../ui/TextField'
+import {
+  fitPxPerBar,
+  LAYOUT,
+  layoutLoomWithTimelines,
+  PX_DEFAULT,
+  zoomAnchored,
+  type NodeBox,
+} from './layout'
+import type { StemModelPresetId } from './loomLibrary'
+import {
+  LoomNode,
+  type NodeActions,
+  type Peaks,
+  type PeaksSource,
+  type RenderProgress,
+} from './LoomNode'
 import { LoomRuler } from './LoomRuler'
-import { nodeById, type LoomNode as LoomNodeModel, type LoomState } from './loomState'
+import {
+  nodeById,
+  type LoomNode as LoomNodeModel,
+  type LoomState,
+  type NodeSliceSchedule,
+} from './loomState'
 import { deckSeam } from './schedule'
 import {
   barSeconds,
@@ -35,6 +55,20 @@ import './loom.css'
 export type { Peaks, PeaksSource, RenderProgress } from './LoomNode'
 export type { WeaveForm } from './WeavePopover'
 
+/** Active mode & target for `WeavePopover`. */
+export type WeaveTarget =
+  | { mode: 'weave'; parentId: string | null; timelineId?: string }
+  | { mode: 'add_ply'; nodeId: string }
+  | { mode: 'replace_ply'; nodeId: string; targetPlyId: string }
+  | {
+      mode: 'inpaint'
+      nodeId: string
+      startBar: number
+      endBar: number
+      targetPlyId: string | null
+    }
+  | { mode: 'bridge_seam'; parentId: string; childId: string }
+
 /** A deck's engine status at its 4 Hz poll; null while nothing is loaded. */
 export type LoomDeckStatus = {
   position: number
@@ -49,7 +83,7 @@ export type LoomViewProps = {
   scrollX: number
   onScrollX: (x: number) => void
   deckStatus: Record<DeckId, LoomDeckStatus>
-  /** `library_clip_peaks` for a song; the view caches by `file:buckets`. */
+  /** `library_clip_peaks` for a song or ply; the view caches by `lib:file:buckets`. */
   peaks: PeaksSource
   /** Renders in flight by node id; a rendering node without one is queued. */
   progress: Record<string, RenderProgress>
@@ -65,10 +99,46 @@ export type LoomViewProps = {
   onRetry: (id: string) => void
   /** Bounce the node's root → node path to one song. */
   onBounce: (id: string) => void
-  onWeave: (parentId: string | null, form: WeaveForm) => void
-  /** A library song dropped on a node or its "what next?" slot. */
-  onDropSong: (file: string, parentId: string) => void
+  onWeave: (parentId: string | null, form: WeaveForm, timelineId?: string) => void
+  /** A library song dropped on a node, its "what next?" slot, or a timeline lane. */
+  onDropSong: (file: string, parentId: string | null, timelineId?: string) => void
   onSelect: (id: string | null) => void
+  /** Multi-timeline, multi-ply, A2A layer, inpainting & slicing callbacks. */
+  onAddTimeline?: () => void
+  onRenameTimeline?: (id: string, name: string) => void
+  onSetTimelineBpm?: (id: string, bpm: number) => void
+  onRemoveTimeline?: (id: string) => void
+  onToggleExpand?: (id: string) => void
+  onSeparateStems?: (id: string, model: StemModelPresetId) => void
+  onFork?: (id: string) => void
+  onSetPlyMix?: (
+    id: string,
+    plyId: string,
+    patch: { gain?: number; muted?: boolean; solo?: boolean },
+  ) => void
+  onActivatePlyTake?: (id: string, plyId: string) => void
+  onRemovePly?: (id: string, plyId: string) => void
+  onDropPly?: (sourceNodeId: string, plyId: string, targetNodeId: string) => void
+  onSplit?: (id: string, atBar?: number) => void
+  onSetSlices?: (id: string, slices: NodeSliceSchedule | null) => void
+  onRenderLayer?: (
+    target:
+      | { mode: 'add_ply'; nodeId: string }
+      | { mode: 'replace_ply'; nodeId: string; targetPlyId: string },
+    form: WeaveForm,
+  ) => void
+  onInpaint?: (
+    target:
+      | {
+          mode: 'inpaint'
+          nodeId: string
+          startBar: number
+          endBar: number
+          targetPlyId: string | null
+        }
+      | { mode: 'bridge_seam'; parentId: string; childId: string },
+    form: WeaveForm,
+  ) => void
   renderAhead: boolean
   /** The media explorer is open: its rating keys own `0` (clear), so the zoom
    * reset leaves it alone. */
@@ -121,10 +191,8 @@ function jumpPath(from: NodeBox, to: NodeBox) {
   return `M${x0},${y0}C${mid},${y0} ${mid},${y1} ${x1},${y1}`
 }
 
-/** The loom canvas: ruler, threads, nodes, take brackets, the decks'
- * shuttles, zoom and pan, and the weave popover. Controlled: the loom state
- * and deck status come in, every gesture goes out as a callback; the view
- * keeps only transient pointer state (a pan, a trim drag, the open weave). */
+/** The loom canvas: ruler, timeline lanes, threads, nodes, take brackets, the
+ * decks' shuttles, zoom and pan, and the weave / layer / inpaint popover. */
 export function LoomView(props: LoomViewProps) {
   const { state, pxPerBar, scrollX, deckStatus, progress, renderAhead, drawerRef } = props
   const { t } = useTranslation()
@@ -134,24 +202,36 @@ export function LoomView(props: LoomViewProps) {
   })
   const canvasRef = useRef<HTMLDivElement>(null)
   const weaveAnchor = useRef<HTMLElement | null>(null)
-  const [weaving, setWeaving] = useState<{ parentId: string | null } | null>(null)
+  const [weaving, setWeaving] = useState<WeaveTarget | null>(null)
   const [trimDraft, setTrimDraft] = useState<{ id: string; in: number; out: number } | null>(null)
-  // The leaf whose "what next?" slot a dragged song is over.
   const [songOverSlot, setSongOverSlot] = useState<string | null>(null)
+  const [songOverLane, setSongOverLane] = useState<string | null>(null)
+  const [editingLane, setEditingLane] = useState<{ id: string; name: string } | null>(null)
   const trimDraftRef = useRef(trimDraft)
   const peaksCache = useRef(new Map<string, Promise<Peaks | null>>())
-  const pan = useRef<{ x: number; y: number; left: number; top: number; moved: boolean } | null>(null)
+  const pan = useRef<{ x: number; y: number; left: number; top: number; moved: boolean } | null>(
+    null,
+  )
 
   // A trim previews live — the tree closes up behind the handle — and lands
   // once, on release.
   const nodes = useMemo(
     () =>
       trimDraft
-        ? state.loom.nodes.map((n) => (n.id === trimDraft.id ? { ...n, in: trimDraft.in, out: trimDraft.out } : n))
+        ? state.loom.nodes.map((n) =>
+            n.id === trimDraft.id ? { ...n, in: trimDraft.in, out: trimDraft.out } : n,
+          )
         : state.loom.nodes,
     [state.loom.nodes, trimDraft],
   )
-  const layout = useMemo(() => layoutLoom(nodes, pxPerBar), [nodes, pxPerBar])
+  const layout = useMemo(
+    () =>
+      layoutLoomWithTimelines({ nodes, timelines: state.loom.timelines }, pxPerBar, (index) =>
+        t('loom.timeline.defaultName', { index: index + 1 }),
+      ),
+    [nodes, state.loom.timelines, pxPerBar, t],
+  )
+  const showLanes = Boolean(state.loom.timelines?.length) || layout.lanes.length > 1
   const width = layout.width + SLOT_WIDTH + CANVAS_MARGIN
   const height = layout.height + NODE_HEIGHT
 
@@ -164,7 +244,8 @@ export function LoomView(props: LoomViewProps) {
       const px = latest.current.pxPerBar
       const scroll = canvas?.scrollLeft ?? 0
       const rect = canvas?.getBoundingClientRect()
-      const offset = canvas && rect ? (clientX ?? rect.left + canvas.clientWidth / 2) - rect.left : 0
+      const offset =
+        canvas && rect ? (clientX ?? rect.left + canvas.clientWidth / 2) - rect.left : 0
       const zoom = zoomAnchored(px, target / px, (scroll + offset - LAYOUT.padX) / px)
       if (zoom.px !== px) {
         latest.current.onPxPerBar(zoom.px)
@@ -173,13 +254,22 @@ export function LoomView(props: LoomViewProps) {
         canvas.scrollLeft = scroll + scrollBy
       }
     }
-    const openWeave = (parentId: string | null, anchor: HTMLElement) => {
+    const openTarget = (target: WeaveTarget, anchor: HTMLElement) => {
       weaveAnchor.current = anchor
-      setWeaving({ parentId })
+      setWeaving(target)
+    }
+    const openWeave = (
+      parentId: string | null,
+      anchor: HTMLElement,
+      timelineId?: string,
+    ) => {
+      openTarget({ mode: 'weave', parentId, timelineId }, anchor)
     }
     const actions: NodeActions = {
-      select: (id) => latest.current.onSelect(latest.current.state.selected === id ? null : id),
-      tie: (deck, id, cut) => (cut ? latest.current.onCut(deck, id) : latest.current.onTie(deck, id)),
+      select: (id) =>
+        latest.current.onSelect(latest.current.state.selected === id ? null : id),
+      tie: (deck, id, cut) =>
+        cut ? latest.current.onCut(deck, id) : latest.current.onTie(deck, id),
       untie: (deck, id) => latest.current.onUntie(deck, id),
       cue: (id) => {
         const { decks } = latest.current.state
@@ -196,7 +286,7 @@ export function LoomView(props: LoomViewProps) {
       keep: (id) => latest.current.onKeep(id),
       discard: (id) => latest.current.onDiscard(id),
       retry: (id) => latest.current.onRetry(id),
-      weave: openWeave,
+      weave: (parentId, anchor) => openWeave(parentId, anchor),
       bounce: (id) => latest.current.onBounce(id),
       trimPreview: (id, inBar, outBar) => {
         trimDraftRef.current = { id, in: inBar, out: outBar }
@@ -207,17 +297,39 @@ export function LoomView(props: LoomViewProps) {
         const node = nodeOf(id)
         trimDraftRef.current = null
         setTrimDraft(null)
-        if (draft?.id === id && node && (draft.in !== node.in || draft.out !== node.out)) {
+        if (
+          draft?.id === id &&
+          node &&
+          (draft.in !== node.in || draft.out !== node.out)
+        ) {
           latest.current.onTrim(id, draft.in, draft.out)
         }
       },
       dropSong: (file, parentId) => latest.current.onDropSong(file, parentId),
+      toggleExpand: (id) => latest.current.onToggleExpand?.(id),
+      separateStems: (id, model) => latest.current.onSeparateStems?.(id, model),
+      fork: (id) => latest.current.onFork?.(id),
+      setPlyMix: (id, plyId, patch) => latest.current.onSetPlyMix?.(id, plyId, patch),
+      activatePlyTake: (id, plyId) => latest.current.onActivatePlyTake?.(id, plyId),
+      removePly: (id, plyId) => latest.current.onRemovePly?.(id, plyId),
+      dropPly: (srcNodeId, plyId, targetNodeId) =>
+        latest.current.onDropPly?.(srcNodeId, plyId, targetNodeId),
+      openAddLayer: (nodeId, anchor) => openTarget({ mode: 'add_ply', nodeId }, anchor),
+      openReplaceLayer: (nodeId, targetPlyId, anchor) =>
+        openTarget({ mode: 'replace_ply', nodeId, targetPlyId }, anchor),
+      openInpaint: (nodeId, startBar, endBar, targetPlyId, anchor) =>
+        openTarget({ mode: 'inpaint', nodeId, startBar, endBar, targetPlyId }, anchor),
+      split: (id, atBar) => latest.current.onSplit?.(id, atBar),
+      setSlices: (id, slices) => latest.current.onSetSlices?.(id, slices),
     }
-    const peaks: PeaksSource = (file, buckets) => {
-      const key = `${file}:${buckets}`
+    const peaks: PeaksSource = (file, buckets, library) => {
+      const key = `${library ?? 'songs'}:${file}:${buckets}`
       let hit = peaksCache.current.get(key)
       if (!hit) {
-        hit = latest.current.peaks(file, buckets).catch(() => null)
+        const req = library
+          ? latest.current.peaks(file, buckets, library)
+          : latest.current.peaks(file, buckets)
+        hit = req.catch(() => null)
         peaksCache.current.set(key, hit)
       }
       return hit
@@ -225,9 +337,11 @@ export function LoomView(props: LoomViewProps) {
     return {
       actions,
       peaks,
+      openTarget,
       openWeave,
       zoomTo,
-      zoomBy: (factor: number, clientX?: number) => zoomTo(latest.current.pxPerBar * factor, clientX),
+      zoomBy: (factor: number, clientX?: number) =>
+        zoomTo(latest.current.pxPerBar * factor, clientX),
       fit: () => {
         latest.current.onPxPerBar(
           fitPxPerBar(latest.current.state.loom.nodes, canvasRef.current?.clientWidth ?? 0),
@@ -259,8 +373,6 @@ export function LoomView(props: LoomViewProps) {
       else return
       event.preventDefault()
     }
-    // ⌘-wheel (or a pinch) zooms at the cursor; React's wheel listener is
-    // passive, so this one is registered by hand to keep the page from zooming.
     const canvas = canvasRef.current
     const onWheel = (event: WheelEvent) => {
       if (!(event.metaKey || event.ctrlKey)) return
@@ -278,8 +390,21 @@ export function LoomView(props: LoomViewProps) {
   // Drag the background to pan; a plain click there clears the selection.
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     const canvas = canvasRef.current
-    if (!canvas || (event.target as Element).closest('.loom-node, .loom__slot, .loom__tag, .loom__empty, button')) return
-    pan.current = { x: event.clientX, y: event.clientY, left: canvas.scrollLeft, top: canvas.scrollTop, moved: false }
+    if (
+      !canvas ||
+      (event.target as Element).closest(
+        '.loom-node, .loom__slot, .loom__tag, .loom__empty, .loom__lane, .loom__seam-dot, button, input, select',
+      )
+    ) {
+      return
+    }
+    pan.current = {
+      x: event.clientX,
+      y: event.clientY,
+      left: canvas.scrollLeft,
+      top: canvas.scrollTop,
+      moved: false,
+    }
     canvas.setPointerCapture?.(event.pointerId)
   }
   const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
@@ -300,9 +425,11 @@ export function LoomView(props: LoomViewProps) {
   const cue = state.decks.a.cue ?? state.decks.b.cue
   const takeGroups = new Map<string, LoomNodeModel[]>()
   for (const node of nodes) {
-    if (node.takeGroup) takeGroups.set(node.takeGroup, [...(takeGroups.get(node.takeGroup) ?? []), node])
+    if (node.takeGroup)
+      takeGroups.set(node.takeGroup, [...(takeGroups.get(node.takeGroup) ?? []), node])
   }
-  for (const [group, members] of takeGroups) if (members.length < 2) takeGroups.delete(group)
+  for (const [group, members] of takeGroups)
+    if (members.length < 2) takeGroups.delete(group)
   const parents = new Set(nodes.map((n) => n.parentId))
 
   const shuttles = DECKS.flatMap((deck) => {
@@ -314,15 +441,24 @@ export function LoomView(props: LoomViewProps) {
     const start = nodeStartSeconds(node)
     const end = nodeEndSeconds(node)
     const position = status?.position ?? start
-    const xAt = (seconds: number) => box.x + clamp((seconds - start) / Math.max(1e-6, end - start), 0, 1) * box.w
+    const xAt = (seconds: number) =>
+      box.x + clamp((seconds - start) / Math.max(1e-6, end - start), 0, 1) * box.w
     const seam = deckSeam(state, deck, node, position, progress)
     const hold = holdRegion(node)
-    // A loop the plan did not place (the FLX4's loop in/out) is the DJ's too.
-    const engineLoop = status?.loop && Math.abs(status.loop.start - hold.start) > 0.01 ? status.loop : null
+    const engineLoop =
+      status?.loop && Math.abs(status.loop.start - hold.start) > 0.01 ? status.loop : null
     const region = runtime.loopBars
-      ? { ...loopRegion(node, runtime.loopStartBar ?? node.in, runtime.loopBars), bars: runtime.loopBars, hold: false }
+      ? {
+          ...loopRegion(node, runtime.loopStartBar ?? node.in, runtime.loopBars),
+          bars: runtime.loopBars,
+          hold: false,
+        }
       : engineLoop
-        ? { ...engineLoop, bars: Math.round((engineLoop.end - engineLoop.start) / barSeconds(node.bpm)), hold: false }
+        ? {
+            ...engineLoop,
+            bars: Math.round((engineLoop.end - engineLoop.start) / barSeconds(node.bpm)),
+            hold: false,
+          }
         : seam.hold
           ? { ...hold, bars: 0, hold: true }
           : null
@@ -331,33 +467,64 @@ export function LoomView(props: LoomViewProps) {
     let tag: string
     let warn = false
     if (!status?.playing) tag = t('loom.shuttle.paused', { deck: letter })
-    else if (region && !region.hold) tag = t('loom.shuttle.loop', { deck: letter, bars: region.bars })
+    else if (region && !region.hold)
+      tag = t('loom.shuttle.loop', { deck: letter, bars: region.bars })
     else if (seam.next?.status === 'ready') {
-      tag = t(seam.auto ? 'loom.shuttle.auto' : 'loom.shuttle.next', { deck: letter, bars: seam.bars, title })
+      tag = t(seam.auto ? 'loom.shuttle.auto' : 'loom.shuttle.next', {
+        deck: letter,
+        bars: seam.bars,
+        title,
+      })
     } else if (seam.next?.status === 'rendering') {
       warn = seam.late > 0
       tag = warn
-        ? t('loom.shuttle.late', { deck: letter, bars: seam.bars, title, late: fmtClock(seam.late) })
+        ? t('loom.shuttle.late', {
+            deck: letter,
+            bars: seam.bars,
+            title,
+            late: fmtClock(seam.late),
+          })
         : t('loom.shuttle.rendering', { deck: letter, bars: seam.bars, title })
     } else {
       warn = seam.bars <= HOLD_WARN_BARS
-      const skipped = renderAhead && !seam.next && node.loras.length > 0 && !parents.has(node.id)
-      tag = t(skipped ? 'loom.shuttle.holdLora' : 'loom.shuttle.hold', { deck: letter, bars: seam.bars })
+      const skipped =
+        renderAhead && !seam.next && node.loras.length > 0 && !parents.has(node.id)
+      tag = t(skipped ? 'loom.shuttle.holdLora' : 'loom.shuttle.hold', {
+        deck: letter,
+        bars: seam.bars,
+      })
     }
     const x = xAt(position)
     const trailFrom = region && position >= region.start ? xAt(region.start) : box.x
-    // Holding (or about to): the leaf's "what next?" slot lights up.
-    const holding = Boolean(status?.playing && seam.hold && !runtime.loopBars && seam.bars <= HOLD_WARN_BARS)
+    const holding = Boolean(
+      status?.playing && seam.hold && !runtime.loopBars && seam.bars <= HOLD_WARN_BARS,
+    )
     return [{ deck, node, box, region, xAt, x, trailFrom, tag, warn, holding }]
   })
 
-  const weaveParent = weaving?.parentId ? nodeById(state.loom.nodes, weaving.parentId) : null
-  const weaveDecks: WeaveDeck[] = weaveParent
-    ? DECKS.filter((deck) => state.decks[deck].nodeId === weaveParent.id).map((deck) => {
-        const status = deckStatus[deck]
-        return { deck, secondsToSeam: status?.playing ? nodeEndSeconds(weaveParent) - status.position : null }
-      })
-    : []
+  const weaveContextNodeId =
+    weaving?.mode === 'weave'
+      ? weaving.parentId
+      : weaving?.mode === 'bridge_seam'
+        ? weaving.parentId
+        : weaving
+          ? weaving.nodeId
+          : null
+  const weaveParent = weaveContextNodeId
+    ? nodeById(state.loom.nodes, weaveContextNodeId)
+    : null
+  const weaveDecks: WeaveDeck[] =
+    weaving?.mode === 'weave' && weaveParent
+      ? DECKS.filter((deck) => state.decks[deck].nodeId === weaveParent.id).map((deck) => {
+          const status = deckStatus[deck]
+          return {
+            deck,
+            secondsToSeam: status?.playing
+              ? nodeEndSeconds(weaveParent) - status.position
+              : null,
+          }
+        })
+      : []
 
   const dropOnTag = (deck: DeckId) => (event: DragEvent<HTMLDivElement>) => {
     const data = event.dataTransfer.getData('text/plain')
@@ -368,16 +535,32 @@ export function LoomView(props: LoomViewProps) {
 
   const tools = (
     <div className="loom__zoom">
-      <Button aria-label={t('loom.view.zoomOut')} title={t('loom.view.zoomOut')} onClick={() => view.zoomBy(0.8)}>
+      <Button
+        aria-label={t('loom.view.zoomOut')}
+        title={t('loom.view.zoomOut')}
+        onClick={() => view.zoomBy(0.8)}
+      >
         {t('loom.view.zoomOutMark')}
       </Button>
       <Button title={t('loom.view.fitHint')} onClick={view.fit}>
         {t('loom.view.fit')}
       </Button>
-      <Button aria-label={t('loom.view.zoomIn')} title={t('loom.view.zoomIn')} onClick={() => view.zoomBy(1.25)}>
+      <Button
+        aria-label={t('loom.view.zoomIn')}
+        title={t('loom.view.zoomIn')}
+        onClick={() => view.zoomBy(1.25)}
+      >
         {t('loom.view.zoomInMark')}
       </Button>
-      <Button title={t('loom.view.newThread')} onClick={(event) => view.openWeave(null, event.currentTarget)}>
+      {props.onAddTimeline ? (
+        <Button title={t('loom.timeline.addHint')} onClick={props.onAddTimeline}>
+          {t('loom.timeline.addMark')}
+        </Button>
+      ) : null}
+      <Button
+        title={t('loom.view.newThread')}
+        onClick={(event) => view.openWeave(null, event.currentTarget)}
+      >
         {t('loom.view.newThreadMark')}
       </Button>
     </div>
@@ -395,7 +578,86 @@ export function LoomView(props: LoomViewProps) {
         onPointerCancel={onPointerUp}
       >
         <div className="loom__content" style={{ width, height }}>
-          <LoomRuler width={width} pxPerBar={pxPerBar} onDrag={(px, anchorX, scrollBy) => view.zoomTo(px, anchorX, scrollBy)} />
+          <LoomRuler
+            width={width}
+            pxPerBar={pxPerBar}
+            onDrag={(px, anchorX, scrollBy) => view.zoomTo(px, anchorX, scrollBy)}
+          />
+          {showLanes
+            ? layout.lanes.map((lane) => {
+                const isEditing = editingLane?.id === lane.id
+                return (
+                  <div
+                    key={lane.id}
+                    className={`loom__lane${songOverLane === lane.id ? ' loom__lane--drop' : ''}`}
+                    style={{ top: lane.y, minHeight: lane.height }}
+                    title={t('loom.timeline.dropHint', { name: lane.name })}
+                    {...songDropTarget(
+                      (over) => setSongOverLane(over ? lane.id : null),
+                      (file) => props.onDropSong(file, null, lane.id),
+                    )}
+                  >
+                    <div className="loom__lane-head">
+                      {isEditing ? (
+                        <TextField
+                          label={t('loom.timeline.nameLabel')}
+                          value={editingLane.name}
+                          onChange={(event) =>
+                            setEditingLane({ id: lane.id, name: event.target.value })
+                          }
+                          onBlur={() => {
+                            if (editingLane.name.trim()) {
+                              props.onRenameTimeline?.(lane.id, editingLane.name.trim())
+                            }
+                            setEditingLane(null)
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') {
+                              if (editingLane.name.trim()) {
+                                props.onRenameTimeline?.(lane.id, editingLane.name.trim())
+                              }
+                              setEditingLane(null)
+                            } else if (event.key === 'Escape') {
+                              setEditingLane(null)
+                            }
+                          }}
+                        />
+                      ) : (
+                        <Button
+                          title={t('loom.timeline.nameLabel')}
+                          onClick={() => setEditingLane({ id: lane.id, name: lane.name })}
+                        >
+                          {lane.name}
+                        </Button>
+                      )}
+                      <span className="loom__lane-bpm">
+                        {t('loom.timeline.bpmBadge', { bpm: lane.bpm })}
+                      </span>
+                    </div>
+                    <div className="loom__lane-actions">
+                      <Button
+                        aria-label={t('loom.timeline.weaveIn', { name: lane.name })}
+                        title={t('loom.timeline.weaveIn', { name: lane.name })}
+                        onClick={(event) =>
+                          view.openWeave(null, event.currentTarget, lane.id)
+                        }
+                      >
+                        {t('loom.timeline.weaveInMark')}
+                      </Button>
+                      {lane.explicit && lane.empty && props.onRemoveTimeline ? (
+                        <Button
+                          aria-label={t('loom.timeline.remove', { name: lane.name })}
+                          title={t('loom.timeline.remove', { name: lane.name })}
+                          onClick={() => props.onRemoveTimeline?.(lane.id)}
+                        >
+                          {t('loom.tools.discardMark')}
+                        </Button>
+                      ) : null}
+                    </div>
+                  </div>
+                )
+              })
+            : null}
           <svg className="loom__threads" width={width} height={height} aria-hidden="true">
             {layout.edges.map(({ from, to }) => {
               const parent = layout.boxes.get(from)
@@ -403,9 +665,12 @@ export function LoomView(props: LoomViewProps) {
               if (!parent || !child) return null
               const ghost = nodeById(nodes, to)?.status === 'rendering'
               const d = edgePath(parent, child)
-              // A rendered edge carries the visuals' sap: a slow light along it.
               return [
-                <path key={`${from}>${to}`} className={`loom__thread${ghost ? ' loom__thread--ghost' : ''}`} d={d} />,
+                <path
+                  key={`${from}>${to}`}
+                  className={`loom__thread${ghost ? ' loom__thread--ghost' : ''}`}
+                  d={d}
+                />,
                 ghost ? null : <path key={`${from}>${to}:sap`} className="loom__sap" d={d} />,
               ]
             })}
@@ -433,6 +698,44 @@ export function LoomView(props: LoomViewProps) {
               ]
             })}
           </svg>
+          {props.onInpaint
+            ? layout.edges.map(({ from, to }) => {
+                const parentBox = layout.boxes.get(from)
+                const childBox = layout.boxes.get(to)
+                const parentNode = nodeById(nodes, from)
+                const childNode = nodeById(nodes, to)
+                if (
+                  !parentBox ||
+                  !childBox ||
+                  parentNode?.status !== 'ready' ||
+                  childNode?.status !== 'ready'
+                ) {
+                  return null
+                }
+                const dotX = (parentBox.x + parentBox.w + childBox.x) / 2
+                const dotY = childBox.y + NODE_HEIGHT / 2
+                return (
+                  <div
+                    key={`seam:${from}>${to}`}
+                    className="loom__seam-dot"
+                    style={{ left: dotX, top: dotY }}
+                  >
+                    <Button
+                      aria-label={t('loom.inpaint.seamHint')}
+                      title={t('loom.inpaint.seamHint')}
+                      onClick={(event) =>
+                        view.openTarget(
+                          { mode: 'bridge_seam', parentId: from, childId: to },
+                          event.currentTarget,
+                        )
+                      }
+                    >
+                      ⟡
+                    </Button>
+                  </div>
+                )
+              })
+            : null}
           {[...takeGroups].map(([group, members]) => {
             const boxes = members.flatMap((m) => layout.boxes.get(m.id) ?? [])
             if (boxes.length === 0) return null
@@ -440,7 +743,11 @@ export function LoomView(props: LoomViewProps) {
             const bottom = Math.max(...boxes.map((b) => b.y)) + NODE_HEIGHT + 4
             const ready = members.filter((m) => m.status === 'ready').length
             return (
-              <div key={group} className="loom__takes" style={{ left: boxes[0].x - 11, top, height: bottom - top }}>
+              <div
+                key={group}
+                className="loom__takes"
+                style={{ left: boxes[0].x - 11, top, height: bottom - top }}
+              >
                 <span>
                   {ready < members.length
                     ? t('loom.takes.rendering', { total: members.length, ready })
@@ -468,7 +775,7 @@ export function LoomView(props: LoomViewProps) {
                 cued={cue?.nodeId === node.id}
                 cueFromBar={cue?.nodeId === node.id && cue.fromBar >= node.in ? cue.fromBar : null}
                 selected={state.selected === node.id}
-                weaving={weaving?.parentId === node.id}
+                weaving={weaveContextNodeId === node.id}
                 hasChildren={parents.has(node.id)}
                 take={members ? members.indexOf(node) + 1 : null}
                 progress={progress[node.id]}
@@ -485,7 +792,11 @@ export function LoomView(props: LoomViewProps) {
               <div
                 key={`slot-${node.id}`}
                 className={`loom__slot${holder ? ' loom__slot--hot' : ''}${songOverSlot === node.id ? ' loom__slot--drop' : ''}`}
-                style={{ left: box.x + box.w + LAYOUT.gap, top: box.y, width: SLOT_WIDTH - LAYOUT.gap }}
+                style={{
+                  left: box.x + box.w + LAYOUT.gap,
+                  top: box.y,
+                  width: SLOT_WIDTH - LAYOUT.gap,
+                }}
                 {...songDropTarget(
                   (over) => setSongOverSlot(over ? node.id : null),
                   (file) => props.onDropSong(file, node.id),
@@ -493,7 +804,9 @@ export function LoomView(props: LoomViewProps) {
               >
                 <Button onClick={(event) => view.openWeave(node.id, event.currentTarget)}>
                   <span className="loom__plus">{t('loom.view.plus')}</span>{' '}
-                  {holder ? t('loom.view.holding', { deck: t(deckLetter(holder.deck)) }) : t('loom.view.whatNext')}
+                  {holder
+                    ? t('loom.view.holding', { deck: t(deckLetter(holder.deck)) })
+                    : t('loom.view.whatNext')}
                 </Button>
               </div>
             )
@@ -503,14 +816,23 @@ export function LoomView(props: LoomViewProps) {
               {region ? (
                 <div
                   className={`loom__loop${region.hold ? ' loom__loop--hold' : ''}`}
-                  style={{ left: xAt(region.start), top: box.y, width: xAt(region.end) - xAt(region.start) }}
+                  style={{
+                    left: xAt(region.start),
+                    top: box.y,
+                    width: xAt(region.end) - xAt(region.start),
+                  }}
                 >
                   <span>
-                    {region.hold ? t('loom.shuttle.holdRegion') : t('loom.shuttle.loopRegion', { bars: region.bars })}
+                    {region.hold
+                      ? t('loom.shuttle.holdRegion')
+                      : t('loom.shuttle.loopRegion', { bars: region.bars })}
                   </span>
                 </div>
               ) : null}
-              <div className="loom__trail" style={{ left: trailFrom, top: box.y, width: Math.max(0, x - trailFrom) }} />
+              <div
+                className="loom__trail"
+                style={{ left: trailFrom, top: box.y, width: Math.max(0, x - trailFrom) }}
+              />
               <div className="loom__head" style={{ left: x, top: box.y - 8 }} />
               <div
                 className={`loom__tag${warn ? ' loom__tag--warn' : ''}`}
@@ -527,10 +849,14 @@ export function LoomView(props: LoomViewProps) {
       </div>
       <div className="loom__drawer" ref={drawerRef} />
       {props.toolsSlot ? createPortal(tools, props.toolsSlot) : tools}
-      {nodes.length === 0 ? (
+      {nodes.length === 0 && !showLanes ? (
         <div className="loom__empty">
           <p>{t('loom.empty')}</p>
-          <Button variant="primary" aria-label={t('loom.view.newThread')} onClick={(event) => view.openWeave(null, event.currentTarget)}>
+          <Button
+            variant="primary"
+            aria-label={t('loom.view.newThread')}
+            onClick={(event) => view.openWeave(null, event.currentTarget)}
+          >
             {t('loom.view.newThreadMark')}
           </Button>
         </div>
@@ -539,8 +865,22 @@ export function LoomView(props: LoomViewProps) {
         open={weaving !== null}
         anchorRef={weaveAnchor}
         parent={weaveParent}
+        target={weaving}
+        nodes={nodes}
         decks={weaveDecks}
-        onWeave={(form) => props.onWeave(weaving?.parentId ?? null, form)}
+        onWeave={(form) => {
+          if (!weaving || weaving.mode === 'weave') {
+            if (weaving?.timelineId) {
+              props.onWeave(weaving.parentId, form, weaving.timelineId)
+            } else {
+              props.onWeave(weaving?.parentId ?? null, form)
+            }
+          } else if (weaving.mode === 'add_ply' || weaving.mode === 'replace_ply') {
+            props.onRenderLayer?.(weaving, form)
+          } else {
+            props.onInpaint?.(weaving, form)
+          }
+        }}
         onClose={() => setWeaving(null)}
       />
     </div>

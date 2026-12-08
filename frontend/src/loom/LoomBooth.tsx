@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next'
 import type { TFunction } from 'i18next'
 
 import { useAudioEngine } from '../audio/engineContext'
-import { invoke } from '../audio/nativeEngine'
+import { invoke, setDeckA2a, setDeckStemKills } from '../audio/nativeEngine'
 import type { DeckId, TrackSource } from '../audio/types'
 import type { TempoRange } from '../audio/track'
 import { useControlBus } from '../control/busContext'
@@ -18,7 +18,7 @@ import { LoomScope } from './LoomScope'
 import { nodeById, type LoomNode } from './loomState'
 import { LoomView, type Peaks } from './LoomView'
 import { deckSeam } from './schedule'
-import { barAt, DEFAULT_BPM, HOLD_WARN_BARS, nodeStartSeconds } from './timing'
+import { barAt, barSeconds, DEFAULT_BPM, HOLD_WARN_BARS, nodeStartSeconds } from './timing'
 import { useLoom, type LoomControls } from './useLoom'
 import { useBeatPulse } from './visuals'
 
@@ -55,8 +55,8 @@ export type LoomBoothHandle = {
   seedSong: (file: string) => void
 }
 
-const peaks = (file: string, buckets: number) =>
-  invoke<Peaks>('library_clip_peaks', { library: 'songs', name: file, buckets })
+const peaks = (file: string, buckets: number, library: 'songs' | 'plies' = 'songs') =>
+  invoke<Peaks>('library_clip_peaks', { library, name: file, buckets })
 
 /** The loom theme's booth: the canvas over the mixer bar. It owns the loom
  * (`useLoom`), the zoom and scroll, the song drop, and the FLX4 loop section. */
@@ -88,17 +88,67 @@ export function LoomBooth({
   const [scrollX, setScrollX] = useState(0)
   // The view's zoom and new-thread buttons render in the bar.
   const [toolsSlot, setToolsSlot] = useState<HTMLElement | null>(null)
+  const [stemKills, setStemKills] = useState<
+    Record<DeckId, [boolean, boolean, boolean, boolean]>
+  >({
+    a: [false, false, false, false],
+    b: [false, false, false, false],
+  })
+  const [liveMrt3, setLiveMrt3] = useState<Record<DeckId, boolean>>({
+    a: false,
+    b: false,
+  })
+
+  const toggleStemKill = (deck: DeckId, busIndex: 0 | 1 | 2 | 3) => {
+    setStemKills((prev) => {
+      const next: [boolean, boolean, boolean, boolean] = [...prev[deck]]
+      next[busIndex] = !next[busIndex]
+      setDeckStemKills(deck, next)
+      return { ...prev, [deck]: next }
+    })
+  }
+
+  const toggleLiveMrt3 = (deck: DeckId) => {
+    const deckIdx = deck === 'a' ? 0 : 1
+    const controls = deck === 'a' ? deckA : deckB
+    const turningOn = !liveMrt3[deck]
+    setLiveMrt3((prev) => ({ ...prev, [deck]: turningOn }))
+    if (turningOn) {
+      controls.leavePlayback?.()
+      controls.setModel?.('mrt3_base')
+      setDeckA2a(deckIdx, { follow: true })
+      void controls.play?.()
+    } else {
+      controls.stop?.()
+      setDeckA2a(deckIdx, { follow: false })
+    }
+  }
 
   useImperativeHandle(ref, () => ({ loadSong, seedSong: dropSong }), [loadSong, dropSong])
 
-  // The FLX4 loop section in Loom theme (App skips these intents there): the
-  // loom's nominal 4/8/16 instead of the grid-required beat loop.
+  const latestBooth = useRef({ state, deckA, deckB })
+  useEffect(() => {
+    latestBooth.current = { state, deckA, deckB }
+  })
+
+  // The FLX4 loop section + Hot-Cue slice juggling in Loom theme.
   useEffect(
     () =>
       bus.subscribe((intent) => {
         if (intent.kind === 'track_beat_loop') beatLoop(intent.deck)
         else if (intent.kind === 'track_loop_halve') stepLoop(intent.deck, -1)
         else if (intent.kind === 'track_loop_double') stepLoop(intent.deck, 1)
+        else if (intent.kind === 'hot_cue_pad') {
+          const cur = latestBooth.current
+          const nodeId = cur.state.decks[intent.deck].nodeId
+          const node = nodeById(cur.state.loom.nodes, nodeId)
+          if (!node?.slices || node.slices.steps.length === 0) return
+          const stepIdx = intent.index % node.slices.steps.length
+          const targetSec =
+            nodeStartSeconds(node) + stepIdx * node.slices.gridBars * barSeconds(node.bpm)
+          const controls = intent.deck === 'a' ? cur.deckA : cur.deckB
+          controls.seekTrack(targetSec)
+        }
       }),
     [bus, beatLoop, stepLoop],
   )
@@ -204,6 +254,21 @@ export function LoomBooth({
         onWeave={loom.weave}
         onDropSong={loom.dropSong}
         onSelect={loom.select}
+        onAddTimeline={() => void loom.addTimeline(Math.round(masterBpm))}
+        onRenameTimeline={loom.renameTimeline}
+        onSetTimelineBpm={loom.setTimelineBpm}
+        onRemoveTimeline={loom.removeTimeline}
+        onToggleExpand={loom.toggleExpand}
+        onSeparateStems={(id, model) => void loom.separateStems(id, model)}
+        onFork={(id) => void loom.forkNode(id)}
+        onSetPlyMix={loom.setPlyMix}
+        onActivatePlyTake={loom.activatePlyTake}
+        onRemovePly={loom.removePly}
+        onDropPly={loom.dropPlyOnNode}
+        onSplit={(id, atBar) => void loom.splitNode(id, atBar)}
+        onSetSlices={loom.setSlices}
+        onRenderLayer={(target, form) => void loom.renderLayer(target, form)}
+        onInpaint={(target, form) => void loom.inpaint(target, form)}
         renderAhead={renderAhead}
         explorerOpen={mediaOpen}
         toolsSlot={toolsSlot}
@@ -212,8 +277,28 @@ export function LoomBooth({
       <LoomMixer
         channels={channels}
         decks={{
-          a: { ...deckPanel(t, loom, 'a', deckA, onSyncA), onBounce: bounceDeck('a', deckA) },
-          b: { ...deckPanel(t, loom, 'b', deckB, onSyncB), onBounce: bounceDeck('b', deckB) },
+          a: {
+            ...deckPanel(t, loom, 'a', deckA, onSyncA),
+            onBounce: bounceDeck('a', deckA),
+            stemKills: stemKills.a,
+            onToggleStemKill: (idx) => toggleStemKill('a', idx),
+            liveMrt3: {
+              active: liveMrt3.a,
+              onToggle: () => toggleLiveMrt3('a'),
+              onPrint: (bars) => void loom.printLiveMrt3('a', bars, masterBpm),
+            },
+          },
+          b: {
+            ...deckPanel(t, loom, 'b', deckB, onSyncB),
+            onBounce: bounceDeck('b', deckB),
+            stemKills: stemKills.b,
+            onToggleStemKill: (idx) => toggleStemKill('b', idx),
+            liveMrt3: {
+              active: liveMrt3.b,
+              onToggle: () => toggleLiveMrt3('b'),
+              onPrint: (bars) => void loom.printLiveMrt3('b', bars, masterBpm),
+            },
+          },
         }}
         crossfade={crossfade}
         onCrossfade={onCrossfade}

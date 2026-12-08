@@ -300,6 +300,26 @@ def run_model_tooling(
     _emit({"event": "done"})
 
 
+def run_stem_model_tooling(model_id: str) -> None:
+    """Download a pure-MLX stem separation model, emitting the same JSON
+    progress events as `run_model_tooling`."""
+    from . import stems
+
+    def _emit(payload: dict) -> None:
+        print(json.dumps(payload), flush=True)
+
+    _emit({"event": "stage", "stage": "download"})
+    try:
+        stems.download_stem_model(
+            model_id,
+            on_file=lambda filename: _emit({"event": "file", "file": filename}),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _emit({"event": "error", "message": str(exc)})
+        raise SystemExit(1) from exc
+    _emit({"event": "done"})
+
+
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="LSDJ per-deck inference sidecar")
     # Deck-sidecar arguments. Not required, so the same binary can run the
@@ -322,11 +342,20 @@ def main(argv=None) -> None:
         help="download an exported Magenta model, emit JSON progress, then exit",
     )
     parser.add_argument(
+        "--download-stem-model",
+        metavar="NAME",
+        help="download a pure-MLX stem separation model, emit JSON progress, then exit",
+    )
+    parser.add_argument(
         "--a2a",
         action="store_true",
         help="force A2A repository selection for model tooling",
     )
     args = parser.parse_args(argv)
+
+    if args.download_stem_model:
+        run_stem_model_tooling(args.download_stem_model)
+        return
 
     if args.init_resources or args.download_model:
         run_model_tooling(

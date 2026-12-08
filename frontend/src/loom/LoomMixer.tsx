@@ -45,6 +45,15 @@ export type LoomDeckPanel = {
   onBounce?: () => void
   /** A loom node dragged onto the panel (`text/plain` = `loom:<id>`): tie it. */
   onDropNode?: (id: string) => void
+  /** Sticky per-deck stem kills (`[drums, bass, other, vocals]`) holding across seams. */
+  stemKills?: [boolean, boolean, boolean, boolean]
+  onToggleStemKill?: (busIndex: 0 | 1 | 2 | 3) => void
+  /** Optional Live MRT3 Accompany + Print Last 8/16 Bars controls in Loom booth. */
+  liveMrt3?: {
+    active: boolean
+    onToggle: () => void
+    onPrint: (bars: 8 | 16) => void
+  }
 }
 
 export type LoomMixerProps = {
@@ -62,6 +71,12 @@ export type LoomMixerProps = {
 
 const LOOP_BARS: LoopBars[] = [4, 8, 16]
 const LOOP_OPTIONS = LOOP_BARS.map((bars) => ({ value: String(bars), label: String(bars) }))
+const STEM_KILL_BUSES: { index: 0 | 1 | 2 | 3; key: 'drums' | 'bass' | 'other' | 'vocals' }[] = [
+  { index: 0, key: 'drums' },
+  { index: 1, key: 'bass' },
+  { index: 2, key: 'other' },
+  { index: 3, key: 'vocals' },
+]
 // Hardware mixers stack HI first; EQ_BANDS stays low→high for the audio
 // chain, this is display order only (as in MixerStrip).
 const EQ_DISPLAY_ORDER: EqBand[] = [...EQ_BANDS].reverse()
@@ -185,6 +200,36 @@ function LoomDeck({
           </span>
         )}
         {deck.bar && <span className="loom-mixer__bar">{deck.bar}</span>}
+        {deck.liveMrt3 && (
+          <span className="loom-mixer__live-mrt3">
+            <Button
+              lit={deck.liveMrt3.active}
+              aria-pressed={deck.liveMrt3.active}
+              title={t('loom.liveMrt3.toggleHint', {
+                deck: t(deckId === 'a' ? 'mixer.deckA' : 'mixer.deckB'),
+              })}
+              onClick={deck.liveMrt3.onToggle}
+            >
+              {t('loom.liveMrt3.toggle')}
+            </Button>
+            {deck.liveMrt3.active && (
+              <>
+                <Button
+                  title={t('loom.liveMrt3.printHint', { bars: 8 })}
+                  onClick={() => deck.liveMrt3?.onPrint(8)}
+                >
+                  {t('loom.liveMrt3.print8')}
+                </Button>
+                <Button
+                  title={t('loom.liveMrt3.printHint', { bars: 16 })}
+                  onClick={() => deck.liveMrt3?.onPrint(16)}
+                >
+                  {t('loom.liveMrt3.print16')}
+                </Button>
+              </>
+            )}
+          </span>
+        )}
         {deck.onBounce && (
           <Button
             aria-label={t('loom.deck.bounce')}
@@ -244,6 +289,35 @@ function LoomDeck({
             deck.onLoop(bars === deck.loopBars ? null : bars)
           }}
         />
+
+        {deck.onToggleStemKill && (
+          <div className="loom-mixer__stems" role="group" aria-label={t('loom.strip.stems')}>
+            <div className="loom-mixer__stems-grid">
+              {STEM_KILL_BUSES.map(({ index, key }) => {
+                const killed = deck.stemKills?.[index] ?? false
+                return (
+                  <Button
+                    key={key}
+                    lit={!killed}
+                    aria-pressed={killed}
+                    aria-label={t(`loom.stemKill.${key}Hint`, {
+                      deck: t(deckId === 'a' ? 'mixer.deckA' : 'mixer.deckB'),
+                    })}
+                    title={t(`loom.stemKill.${key}Hint`, {
+                      deck: t(deckId === 'a' ? 'mixer.deckA' : 'mixer.deckB'),
+                    })}
+                    onClick={() => deck.onToggleStemKill?.(index)}
+                  >
+                    {t(`loom.stemKill.${key}`)}
+                  </Button>
+                )
+              })}
+            </div>
+            <span className="loom-mixer__caption" aria-hidden="true">
+              {t('loom.strip.stems')}
+            </span>
+          </div>
+        )}
 
         <div className="loom-mixer__fader">
           <VerticalFader

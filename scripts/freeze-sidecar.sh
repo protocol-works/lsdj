@@ -82,6 +82,10 @@ mkdir -p "$OUT"
   --copy-metadata magenta_rt \
   --collect-all huggingface_hub \
   --collect-all fsspec \
+  --collect-submodules mlx_audio_separator \
+  --collect-data mlx_audio_separator \
+  --collect-submodules mlx_spectro \
+  --collect-submodules mlx_audio_io \
   --hidden-import click \
   --copy-metadata huggingface_hub \
   --copy-metadata fsspec \

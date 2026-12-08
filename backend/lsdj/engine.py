@@ -12,8 +12,10 @@ import numpy as np
 SAMPLE_RATE = 48_000
 CHANNELS = 2
 FRAME_SECONDS = 0.04
+FRAME_SAMPLES = 1_920
 FRAMES_PER_CHUNK = 25
 CHUNK_SECONDS = FRAMES_PER_CHUNK * FRAME_SECONDS
+A2A_ANTICIPATION_STEPS = 8
 
 # The ADR-0023 performance knob (issue #48): a deck whose performance surface
 # is armed shrinks its chunk toward ~5 frames (200 ms) so steering lands at
@@ -573,3 +575,222 @@ class DeckEngine:
             pieces.append(waveform.samples.astype(np.float32))
         samples = np.concatenate(pieces)[: round(seconds * SAMPLE_RATE)]
         return samples.tobytes()
+
+    def embed_weighted_prompts(
+        self, prompts: list[dict], num_steps: int = 1
+    ) -> list[np.ndarray]:
+        """Embed and blend weighted text + audio prompt chips into 768-D style vectors.
+
+        When any chip specifies an `end_weight` distinct from `weight` and
+        `num_steps > 1`, linearly interpolates chip weights across `0..num_steps-1`
+        and L2-normalizes each blended MusicCoCa vector.
+        """
+        if not prompts:
+            raise ValueError("prompts must be non-empty")
+
+        from magenta_rt import audio
+
+        items: list[tuple[np.ndarray, float, float]] = []
+        for entry in prompts:
+            kind = entry.get("kind", "text")
+            w0 = max(0.0, float(entry.get("weight", 1.0)))
+            raw_end = entry.get("end_weight")
+            w1 = w0 if raw_end is None else max(0.0, float(raw_end))
+            if w0 <= 0.0 and w1 <= 0.0:
+                continue
+            if kind == "audio":
+                pcm = entry.get("pcm")
+                if (
+                    not isinstance(pcm, (bytes, bytearray))
+                    or len(pcm) == 0
+                    or len(pcm) % (CHANNELS * 4)
+                ):
+                    raise ValueError(
+                        "audio prompt chip requires whole interleaved float32 stereo PCM"
+                    )
+                arr = (
+                    np.frombuffer(pcm, dtype="<f4")
+                    .reshape(-1, CHANNELS)
+                    .astype(np.float32)
+                )
+                waveform = audio.Waveform(samples=arr, sample_rate=SAMPLE_RATE)
+                emb = np.asarray(self._system.embed_style(waveform), dtype=np.float32)
+            else:
+                text = str(entry.get("text", "")).strip()
+                if not text:
+                    continue
+                emb = np.asarray(self._embed_cached(text), dtype=np.float32)
+            norm = float(np.linalg.norm(emb))
+            if norm > 1e-8:
+                emb = emb / norm
+            items.append((emb, w0, w1))
+
+        if not items:
+            raise ValueError("prompts need at least one chip with positive weight")
+
+        def blend_at(alpha: float) -> np.ndarray:
+            weights = [(1.0 - alpha) * w0 + alpha * w1 for _, w0, w1 in items]
+            total = sum(weights)
+            if total <= 1e-8:
+                weights = [1.0 / len(items)] * len(items)
+                total = 1.0
+            acc = np.zeros_like(items[0][0], dtype=np.float32)
+            for (emb, _, _), w in zip(items, weights, strict=True):
+                acc = acc + (w / total) * emb
+            norm = float(np.linalg.norm(acc))
+            return acc / norm if norm > 1e-8 else acc
+
+        morph = num_steps > 1 and any(abs(w1 - w0) > 1e-6 for _, w0, w1 in items)
+        if not morph:
+            return [blend_at(0.0)]
+        return [blend_at(i / (num_steps - 1)) for i in range(num_steps)]
+
+    @staticmethod
+    def _pcm_to_stereo_frames(
+        pcm: bytes, target_frames: int | None = None
+    ) -> np.ndarray:
+        if len(pcm) == 0 or len(pcm) % (CHANNELS * 4):
+            raise ValueError("PCM must be non-empty interleaved stereo float32")
+        samples = (
+            np.frombuffer(pcm, dtype="<f4").reshape(-1, CHANNELS).astype(np.float32)
+        )
+        if target_frames is not None:
+            needed = target_frames * FRAME_SAMPLES
+            if samples.shape[0] < needed:
+                pad = np.zeros((needed - samples.shape[0], CHANNELS), dtype=np.float32)
+                samples = np.concatenate([samples, pad], axis=0)
+            else:
+                samples = samples[:needed]
+        else:
+            whole = (samples.shape[0] // FRAME_SAMPLES) * FRAME_SAMPLES
+            if whole == 0:
+                pad = np.zeros(
+                    (FRAME_SAMPLES - samples.shape[0], CHANNELS), dtype=np.float32
+                )
+                samples = np.concatenate([samples, pad], axis=0)
+            else:
+                samples = samples[:whole]
+        return samples
+
+    def render_a2a_clip(
+        self,
+        prompts: list[dict],
+        seconds: float,
+        *,
+        role: str | None = None,
+        input_pcm: bytes | None = None,
+        prefix_pcm: bytes | None = None,
+        include_prefix: bool = True,
+        cfg_musiccoca: float | None = None,
+        cfg_audio: float | None = None,
+        cfg_role: float | None = None,
+        temperature: float | None = None,
+        top_k: int | None = None,
+    ) -> bytes:
+        """Render an offline MRT3 (`mrt3_base`) clip with weighted morphing prompts:
+        - Vertical stem accompaniment (`input_pcm` set, beat-1 causal lead compensated)
+        - Horizontal continuation / single-ply inpaint (`prefix_pcm` via `forced_tokens`)
+        - Standalone root generation (`input_pcm=None, prefix_pcm=None`)
+        """
+        if not getattr(self, "_is_a2a", False):
+            raise RuntimeError("render_a2a_clip requires an A2A model (mrt3_base)")
+        if role is not None and role not in A2A_ROLES:
+            raise ValueError(f"role must be one of {A2A_ROLES} or None")
+
+        import mlx.core as mx
+        from magenta_rt import config
+        from magenta_rt.mlx import system as mlx_system
+        from magenta_rt.mlx.spectrostream import encode as ss_encode
+
+        body_samples = max(FRAME_SAMPLES, round(seconds * SAMPLE_RATE))
+        body_frames = math.ceil(body_samples / FRAME_SAMPLES)
+        num_style_chunks = max(1, math.ceil(body_frames / FRAMES_PER_CHUNK))
+        styles = self.embed_weighted_prompts(prompts, num_style_chunks)
+        tokenized_styles = [self._system._style_tokens(s, 6) for s in styles]
+
+        scales = {
+            "musiccoca": self._cfg_musiccoca
+            if cfg_musiccoca is None
+            else float(cfg_musiccoca),
+            "audio": self._cfg_audio if cfg_audio is None else float(cfg_audio),
+            "role": self._cfg_role if cfg_role is None else float(cfg_role),
+        }
+        temp = (
+            self._temperature
+            if temperature is None
+            else max(MIN_TEMPERATURE, float(temperature))
+        )
+        k = self._top_k if top_k is None else max(MIN_TOP_K, int(top_k))
+
+        prefix_arr: np.ndarray | None = None
+        prefix_codes: np.ndarray | None = None
+        prefix_frames = 0
+        if prefix_pcm:
+            prefix_arr = self._pcm_to_stereo_frames(prefix_pcm)
+            prefix_frames = prefix_arr.shape[0] // FRAME_SAMPLES
+            if self._system._encoder is None:
+                self._system._encoder = ss_encode.load_step_encoder()
+            enc_fn, enc_init = self._system._encoder
+            prefix_codes = ss_encode.encode_audio(prefix_arr, enc_fn, enc_init)
+
+        total_steps = prefix_frames + body_frames
+        audio_rvq = config.INPUT_SPECTROSTREAM.rvq_truncation_level
+        if input_pcm:
+            in_arr = self._pcm_to_stereo_frames(input_pcm, total_steps)
+            lead_samples = A2A_ANTICIPATION_STEPS * FRAME_SAMPLES
+            if in_arr.shape[0] >= lead_samples:
+                lead = in_arr[-lead_samples:]
+            else:
+                lead = np.zeros((lead_samples, CHANNELS), dtype=np.float32)
+            if self._system._encoder is None:
+                self._system._encoder = ss_encode.load_step_encoder()
+            enc_fn, enc_init = self._system._encoder
+            encoded_in = ss_encode.encode_audio(
+                np.concatenate([lead, in_arr], axis=0), enc_fn, enc_init
+            )
+            input_codes = encoded_in[:total_steps, :audio_rvq]
+        else:
+            input_codes = np.full((total_steps, audio_rvq), -1, dtype=np.int64)
+
+        state = mlx_system.A2AStreamState(model_state=list(self._system._initial_state))
+        role_tokens = [-1] if role is None else [config.ROLE_NAMES.index(role)]
+        rvq_depth = self._system._rvq_depth
+        rvq_offsets = (
+            mx.arange(rvq_depth, dtype=mx.int32) * 1024 + config.NUM_RESERVED_TOKENS
+        )
+
+        audio_frames = []
+        for step in range(total_steps):
+            body_idx = max(0, step - prefix_frames)
+            style_idx = min(len(tokenized_styles) - 1, body_idx // FRAMES_PER_CHUNK)
+            conditioning = {
+                config.MUSICCOCA.key: tokenized_styles[style_idx],
+                config.ROLE.key: role_tokens,
+                config.INPUT_SPECTROSTREAM.key: [int(t) for t in input_codes[step]],
+            }
+            args = self._system._build_mlxfn_args(conditioning, scales, temp, k)
+            if prefix_codes is not None and step < prefix_frames:
+                forced = (
+                    mx.array(prefix_codes[step, :rvq_depth], dtype=mx.int32)
+                    + rvq_offsets
+                )[None]
+                args[-1] = forced
+            outputs = self._system._fn(args + state.model_state)
+            mx.eval(outputs)
+            if step >= prefix_frames:
+                audio_frames.append(np.array(outputs[0]))
+            state.model_state = list(outputs[self._system._num_extra_outputs :])
+            state.frames_generated += 1
+
+        if audio_frames:
+            gen_samples = (
+                np.concatenate(audio_frames, axis=-1)[0].T.astype(np.float32) / 32768.0
+            )[:body_samples]
+        else:
+            gen_samples = np.zeros((body_samples, CHANNELS), dtype=np.float32)
+
+        if prefix_arr is not None and include_prefix:
+            out_samples = np.concatenate([prefix_arr, gen_samples], axis=0)
+        else:
+            out_samples = gen_samples
+        return out_samples.astype(np.float32).tobytes()
