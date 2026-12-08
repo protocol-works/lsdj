@@ -114,9 +114,9 @@ into a randomly-passworded temporary Keychain, writes the App Store Connect API
 key to a mode-0600 temporary file, runs `just tauri-release`, uploads only the
 verified DMG, and deletes the signing material even when the build fails. The
 secret-bearing release step never executes the frozen application code. Every
-referenced action is pinned to an immutable commit, and the tested Tauri CLI is
-pinned to `2.11.2`; Dependabot keeps the action pins current through reviewed
-pull requests.
+referenced action is pinned to an immutable commit, and the prebuilt Tauri CLI
+(`2.11.2`) is verified against its pinned SHA-256 digest; Dependabot keeps the
+action pins current through reviewed pull requests.
 
 Create a release from a clean, up-to-date `main` checkout with:
 
