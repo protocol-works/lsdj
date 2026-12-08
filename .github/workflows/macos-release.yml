@@ -96,14 +96,34 @@ jobs:
           }
 
       # These operations run before any signing or notarization secret is
-      # materialized on the runner.
+      # materialized on the runner. Disable Homebrew auto-updates/dependent
+      # upgrades and install the SHA-256-pinned prebuilt Tauri CLI rather than
+      # compiling it from source on the 3-vCPU / 7-GB macOS runner.
       - name: Install build tools and dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          TAURI_CLI_VERSION: "2.11.2"
+          TAURI_CLI_SHA256: "bfe1db27714f49c47ae1d8566e1029ede843ae7aac361fe8c0ba3a4bfc21d877"
         run: |
           set -euo pipefail
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
           brew install just uv
-          cargo install tauri-cli --version '=2.11.2' --locked
+
+          TAURI_CLI_ARCHIVE="$RUNNER_TEMP/cargo-tauri-aarch64-apple-darwin.zip"
+          curl -fsSL --retry 3 \
+            -o "$TAURI_CLI_ARCHIVE" \
+            "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v${TAURI_CLI_VERSION}/cargo-tauri-aarch64-apple-darwin.zip"
+          echo "${TAURI_CLI_SHA256}  ${TAURI_CLI_ARCHIVE}" | shasum -a 256 --check
+          mkdir -p "$HOME/.cargo/bin"
+          unzip -q -o "$TAURI_CLI_ARCHIVE" cargo-tauri -d "$HOME/.cargo/bin"
+          chmod 755 "$HOME/.cargo/bin/cargo-tauri"
+          rm -f "$TAURI_CLI_ARCHIVE"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          [[ "$("$HOME/.cargo/bin/cargo-tauri" --version)" == "tauri-cli ${TAURI_CLI_VERSION}" ]]
+
           npm ci --prefix frontend
 
       - name: Freeze production backend
