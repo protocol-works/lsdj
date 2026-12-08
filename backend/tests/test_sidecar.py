@@ -10,6 +10,8 @@ import threading
 import time
 
 from lsdj.sidecar import (
+    FRAME_A2A_PCM,
+    FRAME_AUDIO_IN,
     FRAME_CONTROL,
     FRAME_EMBED,
     FRAME_PCM,
@@ -221,3 +223,24 @@ def test_cmd_queue_decodes_embed_frame_to_embed_sample():
         "id": "sample:a:1",
         "pcm": pcm,
     }
+
+
+def test_a2a_audio_in_and_out_frames_round_trip():
+    pcm = b"\x09\x08\x07\x06" * 4
+    epoch = 3
+    rec = RecordingSock()
+    write_frame(rec, FRAME_AUDIO_IN, epoch.to_bytes(4, "little") + pcm)
+
+    cmd = SocketCmdQueue(io.BytesIO(bytes(rec.buffer)))
+    assert cmd.get(timeout=1.0) == {
+        "type": "a2a_input",
+        "epoch": 3,
+        "pcm": pcm,
+    }
+
+    out_sock = RecordingSock()
+    out = SocketOutQueue(out_sock)
+    out.put(("a2a_audio", (3, pcm)))
+    ftype, payload = read_frame(io.BytesIO(bytes(out_sock.buffer)))
+    assert ftype == FRAME_A2A_PCM
+    assert payload == (3).to_bytes(4, "little") + pcm

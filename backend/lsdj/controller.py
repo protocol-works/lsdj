@@ -36,7 +36,7 @@ DEFAULT_MODEL = "mrt2_small"
 
 # Rough whole-process footprints (model + MusicCoCa + MLX runtime), used only
 # for the UI's "this combination looks tight" warning — not enforcement.
-MODEL_RAM_ESTIMATE_GB = {"mrt2_small": 2.0, "mrt2_base": 6.0}
+MODEL_RAM_ESTIMATE_GB = {"mrt2_small": 2.0, "mrt2_base": 6.0, "mrt3_base": 6.0}
 
 
 def _total_ram_gb() -> float:

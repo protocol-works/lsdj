@@ -22,6 +22,7 @@ model-loaded round-trip is a native-checklist item.
 """
 
 import argparse
+import inspect
 import json
 import queue
 import re
@@ -30,7 +31,7 @@ import struct
 import sys
 import threading
 
-from .engine import DeckEngine
+from .engine import DeckEngine, is_a2a_model
 from .worker import run_deck_worker
 
 FRAME_PCM = 1
@@ -39,6 +40,13 @@ FRAME_CONTROL = 3
 # Engine → sidecar: a style-sample embed (M15). Binary, not JSON, because it
 # carries raw PCM: [u32 LE id length][id utf-8][interleaved f32 LE PCM].
 FRAME_EMBED = 4
+# Engine → sidecar: live A2A audio tap for MRT3 cross-deck accompaniment:
+# [u32 LE epoch][interleaved f32 LE PCM @ 48 kHz].
+FRAME_AUDIO_IN = 5
+# Sidecar → engine: generated A2A accompaniment tagged with its epoch so the
+# shell reader discards pre-epoch frames across mode transitions:
+# [u32 LE epoch][interleaved f32 LE PCM @ 48 kHz].
+FRAME_A2A_PCM = 6
 
 # u8 frame type, u32 little-endian payload length.
 _HEADER = struct.Struct("<BI")
@@ -76,6 +84,13 @@ class SocketOutQueue:
         with self._lock:
             if kind == "audio":
                 write_frame(self._sock, FRAME_PCM, payload)  # type: ignore[arg-type]
+            elif kind == "a2a_audio":
+                epoch, pcm = payload  # type: ignore[misc]
+                write_frame(
+                    self._sock,
+                    FRAME_A2A_PCM,
+                    int(epoch).to_bytes(4, "little") + pcm,
+                )
             elif kind == "status":
                 write_frame(
                     self._sock, FRAME_STATUS, json.dumps(payload).encode("utf-8")
@@ -110,6 +125,13 @@ class SocketCmdQueue:
                 sample_id = payload[4 : 4 + id_len].decode("utf-8", "replace")
                 pcm = bytes(payload[4 + id_len :])
                 self._queue.put({"type": "embed_sample", "id": sample_id, "pcm": pcm})
+                continue
+            if frame_type == FRAME_AUDIO_IN:
+                if len(payload) < 4:
+                    continue
+                epoch = int.from_bytes(payload[:4], "little")
+                pcm = bytes(payload[4:])
+                self._queue.put({"type": "a2a_input", "epoch": epoch, "pcm": pcm})
                 continue
             if frame_type != FRAME_CONTROL:
                 continue  # ignore other frames (forward-compatible)
@@ -165,8 +187,20 @@ def _emit(obj: dict) -> None:
     sys.stdout.flush()
 
 
+def _invoke_mc_callback(callback, **kwargs) -> None:
+    """Invoke a `magenta_rt.cli.models_commands` click callback, passing `a2a`
+    only when the callback accepts it (keeps lightweight test stubs compatible)."""
+    params = inspect.signature(callback).parameters
+    if "a2a" not in params:
+        kwargs.pop("a2a", None)
+    callback(**kwargs)
+
+
 def run_model_tooling(
-    *, init_resources: bool = False, download_model: str | None = None
+    *,
+    init_resources: bool = False,
+    download_model: str | None = None,
+    a2a: bool = False,
 ) -> None:
     """Install Magenta assets via the upstream `mrt models` code path, emitting
     the JSON progress contract. Raises SystemExit(1) on failure (after an
@@ -180,11 +214,29 @@ def run_model_tooling(
 
     root = str(paths.magenta_home())
     source = mc._DEFAULT_SOURCE
+    model_is_a2a = a2a or (download_model is not None and is_a2a_model(download_model))
     # The `models` group's commands, reached by name (a `checkpoints.download`
     # shadows the module-level `download`, so the group registry is the safe
     # handle).
     init_cmd = mc.models.commands["init"]
     download_cmd = mc.models.commands["download"]
+
+    # Upstream `_apply_a2a_config()` mutates module-level repo/prefix globals
+    # in place without restoring them. Snapshot them so an `init --a2a` (which
+    # fetches the superset resources covering both MRT2 and MRT3) never hijacks
+    # a subsequent MRT2 `download` in the same process.
+    saved_mc_globals = {
+        attr: getattr(mc, attr)
+        for attr in (
+            "_GCS_BUCKET",
+            "_GCS_CHECKPOINTS_PREFIX",
+            "_GCS_MODELS_PREFIX",
+            "_GCS_CHECKPOINTS_DL_PREFIX",
+            "_HF_REPO_NAME",
+            "_HF_REVISION",
+        )
+        if hasattr(mc, attr)
+    }
 
     # The last human line the tooling printed — surfaced as the failure cause if
     # it exits non-zero. Stage labels carry the user-facing wording (keyed in the
@@ -210,12 +262,32 @@ def run_model_tooling(
     try:
         if init_resources:
             _emit({"event": "stage", "stage": "init"})
-            init_cmd.callback(download_path=root, source=source)
+            try:
+                # Fetch from the MRT3 resource tree (a strict superset of MRT2's
+                # resources: includes both spectrostream_encoder.mlxfn and the
+                # MRT3 streaming step encoder + mapper).
+                _invoke_mc_callback(
+                    init_cmd.callback,
+                    download_path=root,
+                    source=source,
+                    a2a=True,
+                )
+            finally:
+                for attr, val in saved_mc_globals.items():
+                    setattr(mc, attr, val)
         if download_model:
             _emit({"event": "stage", "stage": "download"})
-            download_cmd.callback(
-                name=download_model, download_path=root, source=source
-            )
+            try:
+                _invoke_mc_callback(
+                    download_cmd.callback,
+                    name=download_model,
+                    download_path=root,
+                    source=source,
+                    a2a=model_is_a2a,
+                )
+            finally:
+                for attr, val in saved_mc_globals.items():
+                    setattr(mc, attr, val)
     except SystemExit as exc:
         cause = last_message[-1] if last_message else "install failed"
         _emit({"event": "error", "message": f"{cause} (exit {exc.code})"})
@@ -249,12 +321,18 @@ def main(argv=None) -> None:
         metavar="NAME",
         help="download an exported Magenta model, emit JSON progress, then exit",
     )
+    parser.add_argument(
+        "--a2a",
+        action="store_true",
+        help="force A2A repository selection for model tooling",
+    )
     args = parser.parse_args(argv)
 
     if args.init_resources or args.download_model:
         run_model_tooling(
             init_resources=args.init_resources,
             download_model=args.download_model,
+            a2a=args.a2a,
         )
         return
 

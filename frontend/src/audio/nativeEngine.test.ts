@@ -3,6 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SAMPLE_RATE } from './types'
 import {
   createNativeEngine,
+  isA2aModel,
+  resetDeckA2a,
+  setDeckA2a,
   styleAddTarget,
   styleMoveTarget,
   styleSetCursor,
@@ -420,5 +423,34 @@ describe('the style intents', () => {
     // The already-flushed move is not re-sent on the frame.
     flushRaf()
     expect(calls.filter((c) => c.cmd === 'style_set_cursor')).toHaveLength(1)
+  })
+})
+
+describe('the MRT3 A2A intents', () => {
+  it('identifies MRT3 models via isA2aModel', () => {
+    expect(isA2aModel('mrt3_base')).toBe(true)
+    expect(isA2aModel('mrt2_small')).toBe(false)
+    expect(isA2aModel('mrt2_base')).toBe(false)
+    expect(isA2aModel(null)).toBe(false)
+  })
+
+  it('ships discrete follow/role patches immediately and coalesces slider drags per field', () => {
+    setDeckA2a(1, { cfgAudio: 0.4 })
+    setDeckA2a(1, { cfgAudio: 1.2 })
+    setDeckA2a(1, { cfgRole: 3.0 })
+    expect(calls.filter((c) => c.cmd === 'set_deck_a2a')).toHaveLength(0)
+
+    // Discrete role toggle flushes pending slider edits first, then fires immediately.
+    setDeckA2a(1, { role: 'bass+drums' })
+    expect(calls.filter((c) => c.cmd === 'set_deck_a2a')).toEqual([
+      { cmd: 'set_deck_a2a', args: { deck: 1, patch: { cfgAudio: 1.2 } } },
+      { cmd: 'set_deck_a2a', args: { deck: 1, patch: { cfgRole: 3.0 } } },
+      { cmd: 'set_deck_a2a', args: { deck: 1, patch: { role: 'bass+drums' } } },
+    ])
+
+    calls.length = 0
+    setDeckA2a(1, { temperature: 0.9 })
+    resetDeckA2a(1, 'temperature')
+    expect(calls.map((c) => c.cmd)).toEqual(['set_deck_a2a', 'reset_deck_a2a'])
   })
 })

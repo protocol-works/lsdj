@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-use crate::store::{GenerationSnap, InterfaceState, InterfaceStore};
+use crate::store::{A2aSnap, GenerationSnap, InterfaceState, InterfaceStore};
 
 /// The persisted shape. `#[serde(default)]` keeps old files readable as
 /// fields are added; empty strings are the defaults ("system default"
@@ -39,6 +39,8 @@ pub struct ShellSettings {
     /// survives a restart. Reuses the store snapshot shape (like `deck_mixers`
     /// reuses `EqSnap`).
     pub deck_generations: Vec<GenerationSnap>,
+    /// Per-deck MRT3 audio-to-audio accompaniment params, indexed by deck.
+    pub deck_a2a: Vec<A2aSnap>,
     pub crossfade: f32,
     pub cue_mix: f32,
 }
@@ -52,6 +54,7 @@ impl Default for ShellSettings {
             deck_styles: Vec::new(),
             deck_mixers: Vec::new(),
             deck_generations: Vec::new(),
+            deck_a2a: Vec::new(),
             crossfade: 0.5,
             cue_mix: 0.5,
         }
@@ -188,6 +191,7 @@ struct PersistedInterface {
     styles: Vec<DeckStyleSetting>,
     mixers: Vec<DeckMixerSetting>,
     generations: Vec<GenerationSnap>,
+    a2a: Vec<A2aSnap>,
     crossfade: f32,
     cue_mix: f32,
 }
@@ -222,6 +226,16 @@ fn persistable(state: &InterfaceState) -> PersistedInterface {
             })
             .collect(),
         generations: state.decks.iter().map(|deck| deck.generation).collect(),
+        a2a: state
+            .decks
+            .iter()
+            .map(|deck| A2aSnap {
+                // Live cross-deck follow status is ephemeral runtime telemetry;
+                // zeroing it here stops transport starts/stops from writing disk.
+                following_live: false,
+                ..deck.a2a
+            })
+            .collect(),
         crossfade: state.crossfade,
         cue_mix: state.cue_mix,
     }
@@ -247,6 +261,7 @@ pub fn watch_persistence(app: AppHandle, store: &InterfaceStore) {
                 s.deck_styles = slice.styles;
                 s.deck_mixers = slice.mixers;
                 s.deck_generations = slice.generations;
+                s.deck_a2a = slice.a2a;
                 s.crossfade = slice.crossfade;
                 s.cue_mix = slice.cue_mix;
             });
@@ -318,6 +333,16 @@ mod tests {
                 cfg_musiccoca: 3.0,
                 cfg_notes: 1.0,
             }],
+            deck_a2a: vec![A2aSnap {
+                follow: false,
+                following_live: false,
+                role: Some(crate::store::A2aRoleSnap::Drums),
+                temperature: 0.9,
+                top_k: 24,
+                cfg_musiccoca: 1.8,
+                cfg_audio: 1.1,
+                cfg_role: 3.2,
+            }],
             crossfade: 0.25,
             cue_mix: 0.75,
         };
@@ -374,6 +399,7 @@ mod tests {
         assert!(settings.deck_styles.is_empty());
         assert!(settings.deck_mixers.is_empty());
         assert!(settings.deck_generations.is_empty());
+        assert!(settings.deck_a2a.is_empty());
         // The blend defaults are centred, not zeroed.
         assert_eq!(settings.crossfade, 0.5);
         assert_eq!(settings.cue_mix, 0.5);
@@ -402,9 +428,11 @@ mod tests {
         );
         state.set_crossfade(0.25);
         state.set_cue_mix(0.75);
-        // Cue never persists — flipping it must not change the slice.
+        // Cue and live A2A follow telemetry never persist — flipping either must
+        // not change the slice.
         let before_cue = persistable(&state);
         state.set_cue(0, true);
+        state.set_a2a_following_live(0, true);
         assert_eq!(persistable(&state), before_cue);
 
         let slice = persistable(&state);
