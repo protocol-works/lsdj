@@ -52,8 +52,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::telemetry::Telemetry;
 use crate::{
-    DeckHandle, Engine, EqBand, FxKind, LoopSlotStatus, TrackStatus, CHANNELS, DECK_COUNT,
-    LOOP_SLOT_COUNT, SAMPLE_RATE,
+    DeckHandle, Engine, EqBand, FxKind, LoopSlotStatus, TrackStatus, A2A_TAP_RING_FRAMES, CHANNELS,
+    DECK_COUNT, LOOP_SLOT_COUNT, SAMPLE_RATE,
 };
 
 /// Output ring capacity in frames. Sized to a generous ~0.5 s so a slow device
@@ -392,6 +392,13 @@ enum Command {
     SwapMasterRing(Producer<f32>),
     /// Switch the CUE output device: the cue counterpart of [`SwapMasterRing`].
     SwapCueRing(Producer<f32>),
+    /// Flush any queued samples in a deck's live ring (model switch cleanup).
+    FlushDeckRing(usize),
+    /// Start tapping the opposite deck's pre-EQ/FX audio into `Producer` for
+    /// MRT3 cross-deck A2A accompaniment on `deck`, arming the 320 ms sync offset.
+    StartA2aFollow(usize, Producer<f32>),
+    /// Stop MRT3 cross-deck A2A accompaniment on `deck`, closing its tap ring.
+    StopA2aFollow(usize),
 }
 
 /// A point-in-time copy of the per-deck state the IPC thread reads back: track
@@ -502,6 +509,52 @@ impl OutputConsumer {
                 telemetry: Arc::new(Telemetry::new()),
             },
         )
+    }
+}
+
+/// Producer half of a cross-deck A2A tap ring, built off the render thread via
+/// [`Host::new_a2a_tap`] and handed to the engine via [`Host::start_a2a_follow`].
+pub struct A2aTapProducer(Producer<f32>);
+
+/// Consumer half of a cross-deck A2A tap ring, drained by a non-RT sidecar
+/// forwarder thread in 40 ms (`A2A_STEP_FRAMES`) chunks.
+pub struct A2aTapConsumer {
+    consumer: Consumer<f32>,
+}
+
+/// Outcome of draining one fixed-size chunk from [`A2aTapConsumer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum A2aTapRead {
+    /// `out` was completely filled with the requested sample count.
+    Filled,
+    /// Fewer than `out.len()` samples are buffered so far; producer is still open.
+    Pending,
+    /// The engine dropped the matching producer and fewer than `out.len()` samples remain.
+    Closed,
+}
+
+impl A2aTapConsumer {
+    /// Drain an exact `out.len()` chunk of interleaved-stereo f32 samples when
+    /// available.
+    pub fn try_read_exact(&mut self, out: &mut [f32]) -> A2aTapRead {
+        let want = out.len();
+        if self.consumer.slots() < want {
+            if self.consumer.is_abandoned() {
+                return A2aTapRead::Closed;
+            }
+            return A2aTapRead::Pending;
+        }
+        match self.consumer.read_chunk(want) {
+            Ok(chunk) => {
+                let (a, b) = chunk.as_slices();
+                out[..a.len()].copy_from_slice(a);
+                out[a.len()..a.len() + b.len()].copy_from_slice(b);
+                let n = a.len() + b.len();
+                chunk.commit(n);
+                A2aTapRead::Filled
+            }
+            Err(_) => A2aTapRead::Pending,
+        }
     }
 }
 
@@ -713,6 +766,27 @@ impl Host {
     /// Gate the live Realtime deck stream (the `deck_play`/`deck_stop` path).
     pub fn set_deck_playing(&self, deck: usize, playing: bool) {
         self.send(Command::SetDeckPlaying(deck, playing));
+    }
+
+    /// Flush queued samples in `deck`'s live ring (e.g. across a model switch).
+    pub fn flush_deck_ring(&self, deck: usize) {
+        self.send(Command::FlushDeckRing(deck));
+    }
+
+    /// Allocate a fresh cross-deck A2A tap ring off the render thread.
+    pub fn new_a2a_tap(&self) -> (A2aTapProducer, A2aTapConsumer) {
+        let (tx, rx) = RingBuffer::<f32>::new(A2A_TAP_RING_FRAMES * CHANNELS as usize);
+        (A2aTapProducer(tx), A2aTapConsumer { consumer: rx })
+    }
+
+    /// Engage MRT3 cross-deck A2A accompaniment on `deck`, tapping `1 - deck`.
+    pub fn start_a2a_follow(&self, deck: usize, tap: A2aTapProducer) -> bool {
+        self.send(Command::StartA2aFollow(deck, tap.0))
+    }
+
+    /// Disengage MRT3 cross-deck A2A accompaniment on `deck`.
+    pub fn stop_a2a_follow(&self, deck: usize) {
+        self.send(Command::StopA2aFollow(deck));
     }
 
     pub fn set_cue(&self, deck: usize, on: bool) {
@@ -1091,6 +1165,9 @@ impl RenderLoop {
                 // so a cue-device change never disturbs the master stream.
                 self.cue_output = cue;
             }
+            Command::FlushDeckRing(d) => self.engine.flush_deck_ring(d),
+            Command::StartA2aFollow(d, tap) => self.engine.start_a2a_follow(d, tap),
+            Command::StopA2aFollow(d) => self.engine.stop_a2a_follow(d),
         }
     }
 

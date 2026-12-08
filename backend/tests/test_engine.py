@@ -7,12 +7,20 @@ import numpy as np
 import pytest
 
 from lsdj.engine import (
+    A2A_CFG_AUDIO,
+    A2A_CFG_MUSICCOCA,
+    A2A_CFG_ROLE,
+    A2A_TEMPERATURE,
+    A2A_TOP_K,
+    CFG_DRUMS,
     CFG_MUSICCOCA,
     CFG_NOTES,
     DeckEngine,
     FRAMES_PER_CHUNK,
+    KNOWN_MODELS,
     TEMPERATURE,
     TOP_K,
+    is_a2a_model,
 )
 
 
@@ -51,11 +59,10 @@ def sample_pcm(seconds: float) -> bytes:
 
 
 def test_constructor_uses_reference_sampling_defaults(monkeypatch):
-    # The tuning knobs are set once on the system (not per generate) — adopting
-    # the magenta-realtime app defaults, not the raw library floor. Lock them so
-    # a silent revert to the library constructor defaults is caught. cfg_drums
-    # is the baseline for an unsteered deck; the drum-sit control overrides it
-    # per generate_chunk when a flag is active (issue #50).
+    # The tuning knobs are set once on the system — adopting the
+    # magenta-realtime app defaults, not the raw library floor. Lock them so
+    # a silent revert to the library constructor defaults is caught. In
+    # magenta-rt 3.0.0, MRT2 uses MagentaRTSystemStdMlxfn with a cfg_scales dict.
     from magenta_rt.mlx import system
 
     captured = {}
@@ -64,13 +71,41 @@ def test_constructor_uses_reference_sampling_defaults(monkeypatch):
         captured.update(kwargs)
         return SimpleNamespace()
 
-    monkeypatch.setattr(system, "MagentaRT2SystemMlxfn", fake_system)
+    monkeypatch.setattr(system, "MagentaRTSystemStdMlxfn", fake_system)
     DeckEngine(model="mrt2_small")
     assert captured["temperature"] == 1.1
     assert captured["top_k"] == 50
-    assert captured["cfg_musiccoca"] == 1.6
-    assert captured["cfg_notes"] == 2.4
-    assert captured["cfg_drums"] == 4.0
+    assert captured["cfg_scales"] == {
+        "musiccoca": 1.6,
+        "notes": 2.4,
+        "drums": 4.0,
+    }
+
+
+def test_constructor_selects_a2a_system_with_mrt3_defaults(monkeypatch):
+    from magenta_rt.mlx import system
+
+    captured = {}
+
+    def fake_a2a_system(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(system, "MagentaRTSystemA2AMlxfn", fake_a2a_system)
+    engine = DeckEngine(model="mrt3_base")
+    assert engine._is_a2a is True
+    assert captured["size"] == "mrt3_base"
+    assert captured["temperature"] == A2A_TEMPERATURE
+    assert captured["top_k"] == A2A_TOP_K
+    assert captured["cfg_scales"] == {
+        "musiccoca": A2A_CFG_MUSICCOCA,
+        "audio": A2A_CFG_AUDIO,
+        "role": A2A_CFG_ROLE,
+    }
+    assert "mrt3_base" in KNOWN_MODELS
+    assert is_a2a_model("mrt3_base")
+    assert not is_a2a_model("mrt2_small")
+    assert not is_a2a_model("mrt2_base")
 
 
 def test_blends_weighted_embeddings_normalized():
@@ -197,34 +232,33 @@ def test_failed_embed_does_not_evict(monkeypatch):
 
 
 def make_streaming_engine():
-    """An engine whose generate() records the conditioning it was handed."""
+    """An MRT2 engine whose generate() records the conditioning it was handed."""
     engine, _ = make_engine({})
     generate_calls = []
 
     def generate(
-        style=None,
-        notes=None,
-        drums=None,
-        cfg_drums=None,
+        conditioning=None,
+        cfg_scales=None,
         temperature=None,
         top_k=None,
-        cfg_musiccoca=None,
-        cfg_notes=None,
         frames=None,
         state=None,
     ):
+        cond = conditioning or {}
+        scales = cfg_scales or {}
+        notes = cond.get("pianoroll_with_onsets_tokens")
         # A copy: generate_chunk mutates self._notes in place after the call
         # (the onset decay), so recording the live list would show the decayed
         # state, not what this chunk was handed.
         generate_calls.append(
             {
                 "notes": None if notes is None else list(notes),
-                "drums": drums,
-                "cfg_drums": cfg_drums,
+                "drums": cond.get("drum_pianoroll_tokens"),
+                "cfg_drums": scales.get("drums"),
                 "temperature": temperature,
                 "top_k": top_k,
-                "cfg_musiccoca": cfg_musiccoca,
-                "cfg_notes": cfg_notes,
+                "cfg_musiccoca": scales.get("musiccoca"),
+                "cfg_notes": scales.get("notes"),
             }
         )
         return (
@@ -242,7 +276,7 @@ def test_generate_chunk_is_masked_until_steered():
     assert (calls[0]["notes"], calls[0]["drums"], calls[0]["cfg_drums"]) == (
         None,
         None,
-        None,
+        CFG_DRUMS,
     )
 
 
@@ -343,14 +377,14 @@ def test_set_drums_wraps_the_flag_for_the_model():
 def test_drum_cfg_always_reaches_generate():
     # Drums Adherence (issue #50) always guides the drum conditioning — like
     # the reference, independent of the suppress flag. It falls back to the
-    # constructor baseline (None) only before it has ever been set.
+    # reference baseline (CFG_DRUMS) only before it has ever been set.
     engine, calls = make_streaming_engine()
     engine.generate_chunk()  # never set → baseline
     engine.set_drums(0, 5.0)  # suppress, adherence 5
     engine.generate_chunk()
     engine.set_drums(None, 3.0)  # auto — adherence still applies
     engine.generate_chunk()
-    assert [call["cfg_drums"] for call in calls] == [None, 5.0, 3.0]
+    assert [call["cfg_drums"] for call in calls] == [CFG_DRUMS, 5.0, 3.0]
 
 
 def test_set_drums_rejects_out_of_range_cfg():
@@ -446,8 +480,8 @@ def test_render_clip_never_carries_the_stream_conditioning():
     engine, _ = make_engine({"air horn": np.array([1.0, 0.0])})
     kwargs_seen = []
 
-    def generate(style=None, frames=None, state=None, **extra):
-        kwargs_seen.append(extra)
+    def generate(conditioning=None, frames=None, state=None, **extra):
+        kwargs_seen.append({"conditioning": conditioning, **extra})
         return (
             SimpleNamespace(samples=np.zeros((48_000, 2), dtype=np.float32)),
             None,
@@ -458,8 +492,8 @@ def test_render_clip_never_carries_the_stream_conditioning():
     engine.set_drums(1)
     engine.render_clip("air horn", 1.0)
     # The note/drum stream conditioning is absent from a clip render...
-    for key in ("notes", "drums", "cfg_drums"):
-        assert key not in kwargs_seen[0]
+    for key in ("pianoroll_with_onsets_tokens", "drum_pianoroll_tokens"):
+        assert key not in kwargs_seen[0]["conditioning"]
 
 
 def test_render_clip_carries_the_deck_tuning():
@@ -468,7 +502,7 @@ def test_render_clip_carries_the_deck_tuning():
     engine, _ = make_engine({"air horn": np.array([1.0, 0.0])})
     kwargs_seen = []
 
-    def generate(style=None, frames=None, state=None, **extra):
+    def generate(conditioning=None, frames=None, state=None, **extra):
         kwargs_seen.append(extra)
         return (
             SimpleNamespace(samples=np.zeros((48_000, 2), dtype=np.float32)),
@@ -481,9 +515,154 @@ def test_render_clip_carries_the_deck_tuning():
     assert kwargs_seen[0] == {
         "temperature": 0.7,
         "top_k": 20,
-        "cfg_musiccoca": 3.0,
-        "cfg_notes": 1.0,
+        "cfg_scales": {
+            "musiccoca": 3.0,
+            "notes": 1.0,
+            "drums": CFG_DRUMS,
+        },
     }
+
+
+def make_a2a_engine(embeddings: dict[str, np.ndarray] | None = None):
+    """An MRT3 / A2A engine stubbed for fast unit tests."""
+    embeddings = embeddings or {"flute": np.array([1.0, 0.0])}
+    embed_calls = []
+    generate_calls = []
+
+    def embed_style(text_or_audio, use_mapper=False):
+        embed_calls.append((text_or_audio, use_mapper))
+        if isinstance(text_or_audio, str):
+            return embeddings[text_or_audio]
+        return AUDIO_EMBEDDING
+
+    def generate(
+        input_audio=None,
+        style=None,
+        role=None,
+        cfg_scales=None,
+        temperature=None,
+        top_k=None,
+        frames=None,
+        state=None,
+    ):
+        generate_calls.append(
+            {
+                "input_audio": input_audio,
+                "style": style,
+                "role": role,
+                "cfg_scales": dict(cfg_scales or {}),
+                "temperature": temperature,
+                "top_k": top_k,
+                "frames": frames,
+                "state": state,
+            }
+        )
+        n = 1920 if input_audio is not None else (frames or 25) * 1920
+        return (
+            SimpleNamespace(samples=np.ones((n, 2), dtype=np.float32) * 0.25),
+            SimpleNamespace(
+                model_state=["kv"],
+                encoder_state=["enc"],
+                pending_samples=np.zeros((10, 2)),
+                encoder_primed=True,
+            ),
+        )
+
+    engine = DeckEngine.__new__(DeckEngine)
+    engine._is_a2a = True
+    engine._embed_cache = {}
+    engine._samples = {}
+    engine._system = SimpleNamespace(embed_style=embed_style, generate=generate)
+    engine._style = None
+    engine._state = None
+    engine._notes = None
+    engine._drums = None
+    engine._drums_cfg = None
+    engine._role = None
+    engine._temperature = A2A_TEMPERATURE
+    engine._top_k = A2A_TOP_K
+    engine._cfg_musiccoca = A2A_CFG_MUSICCOCA
+    engine._cfg_notes = CFG_NOTES
+    engine._cfg_audio = A2A_CFG_AUDIO
+    engine._cfg_role = A2A_CFG_ROLE
+    engine._chunk_frames = FRAMES_PER_CHUNK
+    return engine, embed_calls, generate_calls
+
+
+def test_a2a_text_embedding_uses_audio_space_mapper():
+    engine, embed_calls, _ = make_a2a_engine({"flute": np.array([1.0, 0.0])})
+    engine.set_style([("flute", 1.0)])
+    assert embed_calls == [("flute", True)]
+
+
+def test_a2a_standalone_generate_chunk_masks_input_audio():
+    engine, _, calls = make_a2a_engine()
+    engine.set_a2a_params(
+        role="bass",
+        temperature=0.9,
+        top_k=24,
+        cfg_musiccoca=1.8,
+        cfg_audio=0.8,
+        cfg_role=3.2,
+    )
+    pcm = engine.generate_chunk()
+    assert len(pcm) == 48_000 * 2 * 4
+    assert calls[0]["input_audio"] is None
+    assert calls[0]["role"] == "bass"
+    assert calls[0]["frames"] == FRAMES_PER_CHUNK
+    assert calls[0]["temperature"] == 0.9
+    assert calls[0]["top_k"] == 24
+    assert calls[0]["cfg_scales"] == {"musiccoca": 1.8, "audio": 0.8, "role": 3.2}
+
+
+def test_a2a_generate_chunk_maps_drum_suppress_when_role_is_unset():
+    engine, _, calls = make_a2a_engine()
+    engine.set_drums(0)
+    engine.generate_chunk()
+    assert calls[0]["role"] == "bass+other"
+
+
+def test_a2a_generate_accompaniment_chunk_and_encoder_reset():
+    engine, _, calls = make_a2a_engine()
+    frame_pcm = np.zeros(1920 * 2, dtype="<f4").tobytes()
+    out = engine.generate_a2a_chunk(frame_pcm)
+    assert len(out) == 1920 * 2 * 4
+    assert calls[0]["input_audio"].sample_rate == 48_000
+    assert calls[0]["input_audio"].samples.shape == (1920, 2)
+
+    # Resetting the encoder for a new tap epoch clears encoder state while
+    # preserving model_state continuity.
+    engine.reset_a2a_encoder()
+    assert engine._state.model_state == ["kv"]
+    assert engine._state.encoder_state is None
+    assert engine._state.pending_samples is None
+    assert engine._state.encoder_primed is False
+
+
+def test_a2a_generate_returns_empty_bytes_on_encoder_prime_frame():
+    engine, _, _ = make_a2a_engine()
+    engine._system.generate = lambda **_kw: (
+        SimpleNamespace(samples=np.zeros((0, 2), dtype=np.float32)),
+        "primed",
+    )
+    frame_pcm = np.zeros(1920 * 2, dtype="<f4").tobytes()
+    assert engine.generate_a2a_chunk(frame_pcm) == b""
+
+
+def test_a2a_params_and_input_validation():
+    mrt2_engine, _ = make_engine({})
+    with pytest.raises(RuntimeError, match="A2A"):
+        mrt2_engine.generate_a2a_chunk(np.zeros(1920 * 2, dtype="<f4").tobytes())
+
+    engine, _, _ = make_a2a_engine()
+    with pytest.raises(ValueError, match="role"):
+        engine.set_a2a_params("vocals", 1.0, 30, 1.4, 0.6, 3.6)
+    with pytest.raises(ValueError, match="cfg_audio"):
+        engine.set_a2a_params("drums", 1.0, 30, 1.4, 2.5, 3.6)
+    with pytest.raises(ValueError, match="cfg_musiccoca"):
+        engine.set_a2a_params("drums", 1.0, 30, 4.5, 0.6, 3.6)
+    with pytest.raises(ValueError, match="whole interleaved"):
+        engine.generate_a2a_chunk(b"\x00" * 6)
 
 
 def test_render_clip_leaves_the_stream_untouched():

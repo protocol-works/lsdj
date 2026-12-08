@@ -17,12 +17,13 @@ import logging
 import queue
 import time
 
-from .engine import DeckEngine
+from .engine import CHANNELS, DeckEngine, SAMPLE_RATE
 
 logger = logging.getLogger(__name__)
 
 IDLE_POLL_SECONDS = 0.2
 TARGET_AHEAD_SECONDS = 3.0
+_BYTES_PER_SECOND = SAMPLE_RATE * CHANNELS * 4
 
 
 def run_deck_worker(
@@ -39,20 +40,24 @@ def run_deck_worker(
     out_queue.put(("status", {"event": "ready", "deck": deck_id, "model": model}))
 
     playing = False
+    a2a_active = False
+    a2a_epoch = 0
+    a2a_audio_bytes = 0
+    a2a_compute_seconds = 0.0
     style: dict | None = None
     chunk_index = 0
     # Pacing clock: seconds of audio emitted since play, vs. wall time since
-    # play. Reset on every stop→play transition.
+    # play. Reset on every stop→play transition (and when leaving A2A follow).
     pace_epoch = 0.0
     pace_seconds = 0.0
 
     while True:
-        # Apply every pending command. Blocks while idle, and while playing
-        # blocks for exactly the throttle wait, so commands are handled
-        # immediately either way.
+        # Apply every pending command. Blocks while idle or while driven by A2A
+        # input frames, and while free-running blocks for exactly the throttle
+        # wait, so commands are handled immediately either way.
         while True:
             try:
-                if playing:
+                if playing and not a2a_active:
                     ahead = pace_seconds - (time.monotonic() - pace_epoch)
                     wait = ahead - TARGET_AHEAD_SECONDS
                     if wait > 0:
@@ -62,8 +67,8 @@ def run_deck_worker(
                 else:
                     cmd = cmd_queue.get(timeout=IDLE_POLL_SECONDS)
             except queue.Empty:
-                if playing:
-                    break  # the next chunk is due
+                if playing and not a2a_active:
+                    break  # the next free-running chunk is due
                 continue
             kind = cmd["type"]
             if kind == "shutdown":
@@ -82,8 +87,82 @@ def run_deck_worker(
                     engine.set_drums(None)
             elif kind == "stop":
                 playing = False
+                a2a_active = False
+                a2a_epoch = 0
+                a2a_audio_bytes = 0
+                a2a_compute_seconds = 0.0
                 engine.set_notes(None)
                 engine.set_drums(None)
+            elif kind == "set_a2a_active":
+                active = bool(cmd.get("active"))
+                a2a_audio_bytes = 0
+                a2a_compute_seconds = 0.0
+                if active:
+                    a2a_active = True
+                    a2a_epoch = int(cmd.get("epoch", 1))
+                    if hasattr(engine, "reset_a2a_encoder"):
+                        engine.reset_a2a_encoder()
+                else:
+                    a2a_active = False
+                    a2a_epoch = 0
+                    if playing:
+                        pace_epoch = time.monotonic()
+                        pace_seconds = 0.0
+            elif kind == "a2a_input":
+                if not playing or not a2a_active or cmd.get("epoch") != a2a_epoch:
+                    continue
+                started = time.monotonic()
+                try:
+                    pcm = engine.generate_a2a_chunk(cmd["pcm"])
+                except Exception:
+                    logger.exception(
+                        "deck %s: A2A generation failed; deck stopped", deck_id
+                    )
+                    playing = False
+                    a2a_active = False
+                    a2a_epoch = 0
+                    out_queue.put(
+                        (
+                            "status",
+                            {
+                                "event": "error",
+                                "error": "generation failed; deck stopped",
+                            },
+                        )
+                    )
+                    out_queue.put(
+                        ("status", {"event": "stopped", "reason": "generation failed"})
+                    )
+                    continue
+                elapsed = time.monotonic() - started
+                a2a_compute_seconds += elapsed
+                if pcm:
+                    out_queue.put(("a2a_audio", (a2a_epoch, pcm)))
+                    a2a_audio_bytes += len(pcm)
+                    # Emit chunk telemetry at ~1 Hz (every 1 s of generated PCM)
+                    # rather than 25 Hz so UI health/RTF updates match MRT2's
+                    # cadence without flooding IPC.
+                    if a2a_audio_bytes >= _BYTES_PER_SECOND:
+                        audio_secs = a2a_audio_bytes / _BYTES_PER_SECOND
+                        rtf = (
+                            round(audio_secs / a2a_compute_seconds, 2)
+                            if a2a_compute_seconds > 0
+                            else None
+                        )
+                        out_queue.put(
+                            (
+                                "status",
+                                {
+                                    "event": "chunk",
+                                    "index": chunk_index,
+                                    "rtf": rtf,
+                                    "style": style,
+                                },
+                            )
+                        )
+                        chunk_index += 1
+                        a2a_audio_bytes = 0
+                        a2a_compute_seconds = 0.0
             elif kind == "render_clip":
                 # Worker-side gate, where the truth lives: rendering on a
                 # playing deck would stall the pacing loop for seconds.
@@ -185,6 +264,37 @@ def run_deck_worker(
                             "status",
                             {
                                 "event": "generation_applied",
+                                "effective_from_chunk": chunk_index,
+                            },
+                        )
+                    )
+            elif kind == "set_a2a_params":
+                try:
+                    engine.set_a2a_params(
+                        cmd.get("role"),
+                        cmd["temperature"],
+                        cmd["top_k"],
+                        cmd["cfg_musiccoca"],
+                        cmd["cfg_audio"],
+                        cmd["cfg_role"],
+                    )
+                except Exception:
+                    logger.exception("deck %s: set_a2a_params failed", deck_id)
+                    out_queue.put(
+                        (
+                            "status",
+                            {
+                                "event": "error",
+                                "error": "set_a2a_params failed; params unchanged",
+                            },
+                        )
+                    )
+                else:
+                    out_queue.put(
+                        (
+                            "status",
+                            {
+                                "event": "a2a_params_applied",
                                 "effective_from_chunk": chunk_index,
                             },
                         )

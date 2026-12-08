@@ -1,0 +1,89 @@
+# MRT3 live accompaniment API — architecture & integration findings
+
+Evaluated on `magenta-rt 3.0.0` (MLX backend, Apple Silicon), 2026-12-08.
+Upstream references: `MODEL-MRT3.md`, `docs/audio_to_audio.md`,
+`magenta_rt/mlx/system.py`, `examples/hello_a2a/`.
+
+## Architectural comparison: MRT3 vs MRT2
+
+| Dimension | MRT2 (`mrt2_small` 230M, `mrt2_base` 2.4B) | MRT3 (`mrt3_base` 2.3B) |
+| --------- | ------------------------------------------- | ----------------------- |
+| **Inference class (`magenta-rt 3.0.0`)** | `MagentaRTSystemStdMlxfn` (replaces 2.x `MagentaRT2SystemMlxfn`) | `MagentaRTSystemA2AMlxfn` |
+| **Core paradigm** | Streaming **MIDI + Style → Audio** | Full-duplex **Audio-to-Audio (A2A) Live Accompaniment** |
+| **Audio codec & frame rate** | 48 kHz stereo `SpectroStream`, 25 Hz (40 ms / 1 920 frames), 12 output RVQ levels | Same 48 kHz stereo `SpectroStream` decoder (12 output RVQ levels) **plus** causal streaming step encoder (`spectrostream_encoder_step.mlxfn`, 8 input RVQ levels, 1-frame / 40 ms encoder prime delay) |
+| **Conditioning channels** | 12 MusicCoCa RVQ tokens + 128 MIDI pitch slots (`-1, 0, 1, 2, 3`) + 1 binary drum flag (`-1, 0, 1`) | 8 input `SpectroStream` RVQ tokens (`-1` when masked/standalone) + 12 MusicCoCa RVQ tokens (top 6 active by default; text prompts projected via `mapper.tflite` with `use_mapper=True`) + 1 target stem-role token (`bass`, `drums`, `other`, `+`-combinations, or `-1` auto) |
+| **MIDI / drum-pianoroll inputs** | Supported (`notes`, `drums`) | **Removed** — rhythm, tempo, and harmony are inferred directly from live input audio + target stem role |
+| **Conditioning Encoder** (`mrt2_base` vs `mrt3_base`) | **4 layers × 1024d**, FFN 4096, 8 heads × 128, `horizon=25` (1 s/layer) | **10 layers × 3072d**, FFN 8192, 24 heads × 128, `horizon=50` (2 s/layer → **40 s input receptive field**) |
+| **Temporal Decoder** (`mrt2_base` vs `mrt3_base`) | **20 layers × 3072d**, FFN 8192, 24 heads × 128, `horizon=25` (**20 s output RF**) | **10 layers × 3072d**, FFN 8192, 24 heads × 128, `horizon=50` self-attention + streaming cross-attention to encoder (**20 s output RF**, **40 s input RF**) |
+| **Depth Decoder** | 6 layers × 1024d, FFN 4096, 8 heads × 128 (12 RVQ tokens/frame) | Identical (6 layers × 1024d, FFN 4096, 8 heads × 128) |
+| **Positional encoding & sinks** | NoPE (`use_rope=False`) + 1 learned attention-sink embedding | **RoPE** (`use_rope=True`) + learned attention-sink **scalars** (`use_attention_sink_scalars=True`) |
+| **Discretized CFG tokens** | `musiccoca`, `notes`, `drums` ∈ `[-1, 7]` (step 1.0) | `musiccoca` ∈ `[-1, 4]` (step 0.2), `audio` ∈ `[0, 2]` (step 0.1), `role` ∈ `[-1, 4]` (step 0.2) — single-pass CFG distillation |
+| **Reference operating point** | `temp=1.1`, `top_k=50`, `cfg_musiccoca=1.6`, `cfg_notes=2.4`, `cfg_drums=4.0` | `temp=1.0`, `top_k=30`, `cfg_musiccoca=1.4`, `cfg_audio=0.6`, `cfg_role=3.6` |
+| **Weights & RAM** | `mrt2_small`: ~443 MB (~2 GB RAM); `mrt2_base`: ~2.8 GB (~6 GB RAM) | `mrt3_base`: ~2.71 GB 8-bit quantized `.mlxfn` (~6 GB RAM) |
+
+## Causal anticipation & cross-deck phase alignment
+
+MRT3 solves real-time accompaniment latency without an external BPM clock through
+three training mechanisms:
+
+1. **8-frame (320 ms) causal anticipation (`input_delay=8`)**: at 25 Hz frame
+   index $i$, the model predicts output accompaniment frame $x_i$ conditioned on
+   live input audio only up to frame $i - 8$, creating a 320 ms causal compute
+   and transport budget so accompaniment lands **on the beat** rather than 320 ms
+   late. (Mechanistic interpretability of `mrt3_base` shows two orthogonal 2D
+   oscillatory clock subspaces in the 3072d residual stream: one tracking the
+   partner's tempo/phase via cross-attention, and one tracking its own tempo via
+   self-attention.)
+2. **Distance-Aware Dropout (`dad_alpha=0.9`, `temporal_self_attention_dropout_prob=0.999`)**
+   plus decoder noise injection prevent autoregressive exposure bias, forcing the
+   decoder to keep attending to live cross-attention changes rather than locking
+   into its own past tokens.
+3. **Single-pass CFG distillation + 8-bit quantization** collapse multi-branch
+   classifier-free guidance into learned conditioning tokens so each 40 ms step
+   runs in a single forward pass (<40 ms/frame on M2 Max / M3 Max / M4 Pro / M5).
+
+### Exact sample alignment inside `lsdj-engine`
+
+Because Deck A and Deck B mix inside `Engine::render_inner` (`src-tauri/engine/src/lib.rs`)
+*before* the output ring and `cpal` device callback, hardware output latency
+cancels out identically across both decks:
+
+- When `Engine::start_a2a_follow(follower, tap_producer)` runs at render sample
+  $t = 0$:
+  1. `Engine` flushes `follower`'s ring and sets `a2a_countdown = 15_360` frames
+     (`8 × 1 920` = `320.000 ms`), outputting silence during the countdown.
+  2. `Engine::render_inner` wait-free pushes the opposite deck's pre-EQ/pre-FX
+     channel-head signal (`pairs[1 - follower]`) into `a2a_taps[follower]`.
+- `MagentaRTSystemA2AMlxfn._encode_stream` primes its causal step encoder on the
+  first 40 ms input chunk (`a_0`, samples `0..1 920`) and emits its first
+  generated 40 ms output chunk (`b_out_0`) immediately upon receiving the second
+  40 ms input chunk (`a_1`, samples `1 920..3 840`).
+- `b_out_0` was trained to align with source frame `a_{0 + 8} = a_8` (starting at
+  sample `8 × 1 920 = 15 360` = `320 ms`).
+- `a_1` finishes rendering at $t = 80\text{ ms}$, leaving **$320 - 80 = 240\text{ ms}$**
+  for loopback TCP + one MLX forward pass before `a2a_countdown` reaches zero at
+  sample `15 360`, where `RingConsumer` releases `b_out_0[0]` on the exact same
+  mix sample as `a_8[0]`.
+
+## LSDJ integration notes
+
+- **Storage migration (`magenta-rt-v3`)**: `magenta-rt 3.0.0` moved its default
+  data path from `MAGENTA_HOME/magenta-rt-v2` to `MAGENTA_HOME/magenta-rt-v3`.
+  `models::ensure_magenta_home` (`src-tauri/src/models.rs`) and `just migrate-models`
+  automatically migrate an existing `magenta-rt-v2` folder in place so installed
+  `mrt2_small` / `mrt2_base` weights carry over without re-downloading. MRT2
+  decks remain ready immediately; installing `mrt3_base` triggers `--init-resources --a2a`
+  to add MRT3's `mapper.tflite` and `spectrostream_encoder_step` weights.
+- **Upstream CLI global mutation**: `magenta_rt.cli.models_commands._apply_a2a_config()`
+  mutates module-level HuggingFace repo globals in place without resetting them.
+  `backend/lsdj/sidecar.py` snapshots and restores those globals around
+  `init_resources` / `download` so A2A resource fetches never corrupt MRT2
+  downloads in the same process.
+- **Standalone fallback & feedback prevention**: `A2aCoordinator` (`src-tauri/src/a2a.rs`)
+  engages the cross-deck tap whenever an `mrt3_base` deck is playing in Realtime
+  mode with `a2a.follow = true` and the opposite deck is audible (track, live
+  stream, or loop pad). When Follow is off or the opposite deck stops, the
+  worker falls back seamlessly to masked-input standalone generation
+  (`input_audio=None`) while preserving its autoregressive `model_state`. If both
+  decks run `mrt3_base` with Follow enabled, `plan_a2a_active` prevents circular
+  feedback so only one deck taps the other at a time.

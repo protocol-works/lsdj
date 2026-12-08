@@ -38,6 +38,7 @@ use lsdj_engine::host::Host;
 use lsdj_engine::DeckHandle;
 use tauri::Manager;
 
+mod a2a;
 mod analysis;
 mod child_process;
 mod commands;
@@ -213,27 +214,37 @@ fn start_sidecars(
                 // write the shell-side truth, so an agent sees a dead or
                 // switching worker without a webview round-trip.
                 if let Some(event) = sidecar::status_event(&json) {
+                    let reported_model = sidecar::status_model(&json);
                     if let Some(store) = app.try_state::<store::InterfaceStore>() {
                         match event.as_str() {
                             "worker_died" => store.set_worker_health(idx, true, false),
-                            "model_loading" => store.set_worker_health(idx, false, true),
-                            "ready" => store.set_worker_health(idx, false, false),
+                            "model_loading" => {
+                                if let Some(model) = reported_model.clone() {
+                                    store.set_deck_model(idx, Some(model));
+                                }
+                                store.set_worker_health(idx, false, true);
+                            }
+                            "ready" => {
+                                if let Some(model) = reported_model.clone() {
+                                    store.set_deck_model(idx, Some(model));
+                                }
+                                store.set_worker_health(idx, false, false);
+                            }
                             _ => {}
                         }
                     }
                     // A fresh worker has no conditioning: push the deck's
                     // current style blend again (ADR-0020 phase B — the
                     // shell sender owns the resend the webview used to do), and
-                    // re-send the authored generation params (issue #84) — the
-                    // worker starts at the reference baseline, so this is the
-                    // moment the deck's persisted tuning (re)takes effect, for a
-                    // render on a stopped deck as much as the live stream.
+                    // re-send the authored operating-point params matching the
+                    // worker's model (`set_a2a_params` on MRT3, `set_generation`
+                    // on MRT2).
                     if event == "ready" {
                         if let Some(sender) = app.try_state::<style_send::StyleSender>() {
                             sender.resend(idx);
                         }
                         if let Some(notes) = app.try_state::<midi::notes::NoteSteering>() {
-                            notes.reassert_generation(idx);
+                            notes.reassert_for_model(idx, reported_model.as_deref());
                         }
                     }
                 }
@@ -717,6 +728,13 @@ pub fn run() {
                         .unwrap_or_default()
                         .clamped();
                     store_state.set_deck_generation(deck, generation);
+                    let a2a = shell_settings
+                        .deck_a2a
+                        .get(deck)
+                        .copied()
+                        .unwrap_or_default()
+                        .clamped();
+                    store_state.set_deck_a2a(deck, a2a);
                 }
                 host.set_crossfade(shell_settings.crossfade);
                 store_state.set_crossfade(shell_settings.crossfade);
@@ -754,6 +772,12 @@ pub fn run() {
                         .copied()
                         .unwrap_or_default();
                     notes.hydrate_generation(deck, generation);
+                    let a2a = shell_settings
+                        .deck_a2a
+                        .get(deck)
+                        .copied()
+                        .unwrap_or_default();
+                    notes.hydrate_a2a(deck, a2a);
                 }
             }
             // Native MIDI I/O (ADR-0031): controller binding, translation, LEDs,
@@ -767,6 +791,11 @@ pub fn run() {
             app.manage(taps);
             app.manage(analysis_feed);
             app.manage(analysis::track::TrackAnalysis::new(lsdj_engine::DECK_COUNT));
+            let a2a_coordinator = a2a::A2aCoordinator::start(
+                app.handle().clone(),
+                &app.state::<store::InterfaceStore>(),
+            );
+            app.manage(a2a_coordinator);
             app.manage(generation_server);
             // The native MCP server (ADR-0020 Phase 2): an external agent as a
             // co-DJ. Always on, loopback-only, token-guarded; its tools mutate the
@@ -877,6 +906,8 @@ pub fn run() {
             commands::set_deck_drums_strength,
             commands::set_deck_generation,
             commands::reset_deck_generation,
+            commands::set_deck_a2a,
+            commands::reset_deck_a2a,
             commands::deck_play,
             commands::deck_stop,
             commands::deck_set_prompt,
@@ -907,6 +938,7 @@ pub fn run() {
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 use tauri::Manager;
+                app.state::<a2a::A2aCoordinator>().shutdown();
                 app.state::<generation::GenerationServer>().shutdown();
                 app.state::<sidecar::Sidecars>().shutdown();
                 app.state::<models::InstallManager>().shutdown();

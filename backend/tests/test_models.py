@@ -126,3 +126,35 @@ def test_download_failure_becomes_an_error_event(tmp_path, monkeypatch, capsys):
     # actual reason, not just an exit code, so the no-terminal UI is actionable.
     assert lines[-1]["event"] == "error"
     assert "no weights" in lines[-1]["message"]
+
+
+def test_download_passes_a2a_flag_for_mrt3_and_restores_repo_globals(
+    tmp_path, monkeypatch, capsys
+):
+    from magenta_rt.cli import models_commands as mc
+
+    monkeypatch.setattr("magenta_rt.paths.magenta_home", lambda: tmp_path)
+    original_repo = mc._HF_REPO_NAME
+    calls = []
+
+    def fake_init(download_path, source, a2a=False):
+        calls.append(("init", a2a))
+        if a2a:
+            mc._HF_REPO_NAME = "google/magenta-realtime-3"
+
+    def fake_download(name, download_path, source, a2a=False):
+        calls.append(("download", name, a2a, mc._HF_REPO_NAME))
+
+    monkeypatch.setattr(mc.models.commands["init"], "callback", fake_init)
+    _patch_download(monkeypatch, fake_download)
+
+    sidecar.run_model_tooling(init_resources=True, download_model="mrt2_small")
+    sidecar.run_model_tooling(download_model="mrt3_base")
+
+    # init fetches the superset resources (a2a=True), but mc._HF_REPO_NAME is
+    # restored before mrt2_small downloads; mrt3_base gets a2a=True.
+    assert calls == [
+        ("init", True),
+        ("download", "mrt2_small", False, original_repo),
+        ("download", "mrt3_base", True, original_repo),
+    ]
