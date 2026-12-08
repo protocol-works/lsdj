@@ -3,7 +3,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { DeckSnap, InterfaceState } from '../audio/nativeEngine'
 import {
+  resetDeckA2a,
   resetDeckGeneration,
+  setDeckA2a,
   setDeckDrums,
   setDeckDrumsStrength,
   setDeckGeneration,
@@ -24,6 +26,8 @@ vi.mock('../audio/nativeEngine', async (importOriginal) => {
     setDeckDrumsStrength: vi.fn(),
     setDeckGeneration: vi.fn(),
     resetDeckGeneration: vi.fn(),
+    setDeckA2a: vi.fn(),
+    resetDeckA2a: vi.fn(),
   }
 })
 
@@ -80,6 +84,8 @@ beforeEach(() => {
   vi.mocked(setDeckDrumsStrength).mockClear()
   vi.mocked(setDeckGeneration).mockClear()
   vi.mocked(resetDeckGeneration).mockClear()
+  vi.mocked(setDeckA2a).mockClear()
+  vi.mocked(resetDeckA2a).mockClear()
 })
 
 describe('PerformanceDrawer', () => {
@@ -336,5 +342,63 @@ describe('PerformanceDrawer', () => {
     render(<PerformanceDrawer deckId="b" deckIndex={1} />)
     fireEvent.click(screen.getByRole('button', { name: 'Config' }))
     expect(screen.getByRole('status')).toHaveTextContent('Holding C4 E4 G4')
+  })
+
+  it('switches to MRT3 accompaniment controls when model is mrt3_base and back for MRT2', () => {
+    vi.mocked(useInterfaceStore).mockReturnValue(
+      storeWith({
+        model: 'mrt3_base',
+        a2a: {
+          follow: true,
+          followingLive: true,
+          role: 'drums',
+          temperature: 1.0,
+          topK: 30,
+          cfgMusiccoca: 1.4,
+          cfgAudio: 0.6,
+          cfgRole: 3.6,
+        },
+      }),
+    )
+    const { container, rerender } = render(<PerformanceDrawer deckId="b" deckIndex={1} />)
+    // Rail LED lights while accompanying the opposite deck live.
+    expect(container.querySelector('.deck__perform-rail-led--on')).not.toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Config' }))
+    expect(screen.queryByRole('switch', { name: 'MIDI steering' })).toBeNull()
+    expect(screen.queryByRole('switch', { name: 'No drums' })).toBeNull()
+
+    const follow = screen.getByRole('switch', { name: 'Follow deck A' })
+    expect(follow).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('status')).toHaveTextContent('Accompanying deck A live')
+
+    // Toggling Follow writes { follow: false }.
+    fireEvent.click(follow)
+    expect(setDeckA2a).toHaveBeenCalledWith(1, { follow: false })
+
+    // Role buttons compose subsets in canonical alphabetical wire order:
+    // 'drums' is active -> clicking 'Bass' yields 'bass+drums'.
+    expect(screen.getByRole('button', { name: 'Drums' })).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(screen.getByRole('button', { name: 'Bass' }))
+    expect(setDeckA2a).toHaveBeenCalledWith(1, { role: 'bass+drums' })
+
+    // Auto clears back to 'auto'.
+    fireEvent.click(screen.getByRole('button', { name: 'Auto' }))
+    expect(setDeckA2a).toHaveBeenCalledWith(1, { role: 'auto' })
+
+    // MRT3 sliders & resets route through setDeckA2a / resetDeckA2a.
+    const inputSlider = screen.getByLabelText('Input adherence — 0.6') as HTMLInputElement
+    expect(inputSlider.max).toBe('2')
+    fireEvent.change(inputSlider, { target: { value: '1.2' } })
+    expect(setDeckA2a).toHaveBeenCalledWith(1, { cfgAudio: 1.2 })
+
+    fireEvent.click(screen.getByLabelText('Reset Role adherence to default'))
+    expect(resetDeckA2a).toHaveBeenCalledWith(1, 'cfgRole')
+
+    // Switching back to mrt2_small restores MIDI steering + No drums.
+    vi.mocked(useInterfaceStore).mockReturnValue(storeWith({ model: 'mrt2_small' }))
+    rerender(<PerformanceDrawer deckId="b" deckIndex={1} />)
+    expect(screen.getByRole('switch', { name: 'MIDI steering' })).toBeInTheDocument()
+    expect(screen.getByRole('switch', { name: 'No drums' })).toBeInTheDocument()
   })
 })

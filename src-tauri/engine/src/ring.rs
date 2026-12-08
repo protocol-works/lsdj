@@ -17,7 +17,9 @@ use std::sync::Arc;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::telemetry::Telemetry;
-use crate::{CHANNELS, HISTORY_FRAMES, PREBUFFER_FRAMES, RING_FRAMES, SAMPLE_RATE};
+use crate::{
+    A2A_PREBUFFER_FRAMES, CHANNELS, HISTORY_FRAMES, PREBUFFER_FRAMES, RING_FRAMES, SAMPLE_RATE,
+};
 
 /// Interleaved-stereo samples per frame.
 const SAMPLES_PER_FRAME: usize = CHANNELS as usize;
@@ -27,6 +29,9 @@ const RING_CAPACITY_SAMPLES: usize = RING_FRAMES * SAMPLES_PER_FRAME;
 
 /// Prebuffer high-water mark in interleaved f32 samples.
 const PREBUFFER_SAMPLES: usize = PREBUFFER_FRAMES * SAMPLES_PER_FRAME;
+
+/// Live A2A prebuffer high-water mark in interleaved f32 samples (80 ms).
+const A2A_PREBUFFER_SAMPLES: usize = A2A_PREBUFFER_FRAMES * SAMPLES_PER_FRAME;
 
 /// Construct the producer + consumer halves of one deck's ring.
 ///
@@ -48,6 +53,8 @@ pub(crate) fn new_deck_ring(
             // the sidecar feeds it (the worker only feeds once told to play), and
             // deck_stop/deck_play toggle it from there.
             playing: true,
+            a2a_mode: false,
+            a2a_countdown: 0,
             telemetry,
             history: PlayedHistory::new(),
         },
@@ -200,6 +207,13 @@ pub(crate) struct RingConsumer {
     /// Underruns are suppressed while stopped (a drained buffer is intentional,
     /// not a starvation) and resume re-primes a fresh lead (see [`set_playing`]).
     playing: bool,
+    /// True while this deck is locked in live MRT3 A2A accompaniment mode
+    /// (uses the tighter 80 ms prebuffer threshold instead of 1.5 s).
+    a2a_mode: bool,
+    /// Remaining silent anticipation frames before popping the first A2A output
+    /// frame, aligning MRT3's 8-frame (320 ms) causal prediction with the
+    /// tapped source deck to the exact sample.
+    a2a_countdown: usize,
     telemetry: Arc<Telemetry>,
     /// Recently-played stereo frames, retained for freeze-pad / style-sample
     /// capture (M13/M15, ADR-0009). `pop_frame` writes every consumed frame here;
@@ -223,21 +237,28 @@ impl RingConsumer {
     /// Wait-free: only atomic stores and `rtrb` slot reads. No alloc, no lock.
     #[inline]
     pub(crate) fn account_block(&mut self, frames: usize) {
-        let need = frames * SAMPLES_PER_FRAME;
         let filled = self.filled_samples();
+        let prime_threshold = if self.a2a_mode {
+            A2A_PREBUFFER_SAMPLES
+        } else {
+            PREBUFFER_SAMPLES
+        };
 
-        // Prebuffer gate: once the ring has buffered at least PREBUFFER_SAMPLES,
+        // Prebuffer gate: once the ring has buffered at least `prime_threshold`,
         // the deck is "primed" and from then on shortfalls count as underruns.
-        if !self.primed && filled >= PREBUFFER_SAMPLES {
+        if !self.primed && filled >= prime_threshold {
             self.primed = true;
             self.telemetry.set_primed(self.deck);
         }
 
         if self.primed {
             self.telemetry.record_fill(self.deck, filled / SAMPLES_PER_FRAME);
-            // Only a *playing* deck can underrun: a stopped deck is intentionally
-            // not drained, so a short ring is the held buffer, not a starvation.
-            if self.playing && filled < need {
+            // Only a *playing* deck past any A2A anticipation countdown can
+            // underrun: a stopped deck or a deck counting down its 320 ms sync
+            // offset is intentionally holding its ring.
+            let drain_frames = frames.saturating_sub(self.a2a_countdown);
+            let need = drain_frames * SAMPLES_PER_FRAME;
+            if self.playing && drain_frames > 0 && filled < need {
                 self.telemetry.note_underrun();
             }
         }
@@ -254,6 +275,10 @@ impl RingConsumer {
     /// listener was never fed.
     #[inline]
     pub(crate) fn pop_frame(&mut self) -> (f32, f32) {
+        if self.playing && self.a2a_countdown > 0 {
+            self.a2a_countdown -= 1;
+            return (0.0, 0.0);
+        }
         if self.consumer.slots() < SAMPLES_PER_FRAME {
             return (0.0, 0.0);
         }
@@ -270,6 +295,37 @@ impl RingConsumer {
             // window (ADR-0009). Resume re-primes from fresh generation.
             (0.0, 0.0)
         }
+    }
+
+    /// Discard any queued samples immediately and re-arm the prebuffer (used on
+    /// model switch and when entering live A2A follow so a stale 3 s free-run
+    /// buffer does not delay synchronized accompaniment). Wait-free.
+    pub(crate) fn flush(&mut self) {
+        let avail = self.consumer.slots();
+        if avail > 0 {
+            if let Ok(chunk) = self.consumer.read_chunk(avail) {
+                let n = chunk.len();
+                chunk.commit(n);
+            }
+        }
+        self.primed = false;
+    }
+
+    /// Arm live A2A phase-aligned playout: flush stale free-run audio and wait
+    /// `countdown_frames` (320 ms) from the first tapped source frame before
+    /// popping the first generated accompaniment frame.
+    pub(crate) fn start_a2a_countdown(&mut self, countdown_frames: usize) {
+        self.flush();
+        self.a2a_mode = true;
+        self.a2a_countdown = countdown_frames;
+    }
+
+    /// Leave live A2A mode, returning prebuffer accounting to the standard
+    /// free-running threshold while keeping any remaining audio continuous.
+    pub(crate) fn stop_a2a(&mut self) {
+        self.a2a_mode = false;
+        self.a2a_countdown = 0;
+        self.primed = false;
     }
 
     /// Copy the most recent `frames` played frames as planar `(left, right)`,
@@ -302,6 +358,10 @@ impl RingConsumer {
         // underruns. (No-op on the cold first play — already unprimed.)
         if playing && !self.playing {
             self.primed = false;
+        }
+        if !playing {
+            self.a2a_mode = false;
+            self.a2a_countdown = 0;
         }
         self.playing = playing;
     }

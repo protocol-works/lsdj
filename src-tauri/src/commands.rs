@@ -41,7 +41,8 @@ use crate::samples::{NewSample, SampleEntry, SampleLibrary};
 use crate::sidecar::{PcmTaps, Sidecars};
 use crate::songs::{NewSong, SongEntry, SongLibrary};
 use crate::store::{
-    GenerationField, GenerationPatch, InterfaceState, InterfaceStore, PerformanceSnap,
+    A2aField, A2aPatch, GenerationField, GenerationPatch, InterfaceState, InterfaceStore,
+    PerformanceSnap,
 };
 
 /// Reject a deck index outside `[0, DECK_COUNT)`. A bad index from the webview is
@@ -1507,6 +1508,7 @@ pub fn deck_set_prompt(state: tauri::State<'_, Sidecars>, deck: usize, prompt: S
 #[tauri::command]
 pub async fn deck_set_model(
     state: tauri::State<'_, Sidecars>,
+    engine: tauri::State<'_, Host>,
     deck: usize,
     model: String,
 ) -> Result<(), String> {
@@ -1516,7 +1518,12 @@ pub async fn deck_set_model(
     if model.is_empty() || model.len() > 64 {
         return Err("invalid model name".into());
     }
-    state.restart(deck, &model)
+    state.restart(deck, &model)?;
+    // Silence the deck and flush any buffered PCM from the outgoing model so no
+    // old-model tail plays out across the switch.
+    engine.set_deck_playing(deck, false);
+    engine.flush_deck_ring(deck);
+    Ok(())
 }
 
 /// Embed a captured style sample (M15) into a deck's sidecar. The payload is
@@ -1720,6 +1727,24 @@ pub fn reset_deck_generation(
 ) {
     if valid_deck(deck) {
         notes.reset_generation_field(deck, field);
+    }
+}
+
+/// Edit a deck's MRT3 audio-to-audio accompaniment config (`docs/spike-mrt3.md`):
+/// partial patch merged under the note-steering lock, clamped, forwarded to the
+/// MRT3 worker, and mirrored into the store.
+#[tauri::command]
+pub fn set_deck_a2a(notes: tauri::State<'_, NoteSteering>, deck: usize, patch: A2aPatch) {
+    if valid_deck(deck) {
+        notes.patch_a2a(deck, patch);
+    }
+}
+
+/// Reset one MRT3 accompaniment param to the reference baseline (`DEFAULT_A2A_*`).
+#[tauri::command]
+pub fn reset_deck_a2a(notes: tauri::State<'_, NoteSteering>, deck: usize, field: A2aField) {
+    if valid_deck(deck) {
+        notes.reset_a2a_field(deck, field);
     }
 }
 

@@ -1,11 +1,11 @@
 [project]
 name = "lsdj-backend"
 version = "0.1.0"
-description = "LSDJ backend: MRT2 deck workers behind a FastAPI WebSocket controller"
+description = "LSDJ backend: Magenta RT deck workers behind a FastAPI generation controller"
 requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.136.3",
-    "magenta-rt[mlx]>=2.0.2",
+    "magenta-rt[mlx]>=3.0.0",
     "python-multipart>=0.0.32",
     "uvicorn[standard]>=0.49.0",
 ]

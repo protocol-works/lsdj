@@ -25,9 +25,6 @@ PYTHON_MINOR="3.13"
 SP="$VENV/lib/python$PYTHON_MINOR/site-packages"
 PYI="$VENV/bin/pyinstaller"
 BACKEND="$REPO/backend"
-# sequence_layers is vendored under magenta_rt with a hyphen dir and injected
-# onto sys.path at runtime; point PyInstaller's analysis at it directly.
-SEQLAYERS_DIR="$SP/magenta_rt/_vendor/sequence-layers"
 OUT="$REPO/src-tauri/sidecar-dist"
 
 fail() {
@@ -69,7 +66,6 @@ mkdir -p "$OUT"
   --console \
   --distpath "$OUT" \
   --paths "$BACKEND" \
-  --paths "$SEQLAYERS_DIR" \
   --hidden-import lsdj.engine \
   --hidden-import lsdj.worker \
   --hidden-import lsdj.sidecar \
@@ -79,6 +75,7 @@ mkdir -p "$OUT"
   --collect-all mlx \
   --collect-all mlx_metal \
   --collect-submodules magenta_rt \
+  --collect-data magenta_rt \
   --collect-submodules sequence_layers \
   --collect-submodules ai_edge_litert \
   --collect-binaries ai_edge_litert \
