@@ -51,6 +51,82 @@ pub const TRACK_RATE_RANGE: f64 = 0.5;
 /// engine's fixed [`crate::SAMPLE_RATE`].
 pub const MIN_TRACK_LOOP_FRAMES: u64 = (0.05 * crate::SAMPLE_RATE as f64) as u64;
 
+/// Maximum simultaneous stem/layer plies stacked inside one [`BufferSource`].
+/// Fixed inline capacity keeps queued node swaps 100% allocation-free on the RT path.
+pub const MAX_PLIES: usize = 8;
+
+/// Sticky DJ stem-kill buses (`Drums | Bass | Other | Vocals`).
+pub const STEM_BUS_COUNT: usize = 4;
+
+/// Maximum steps in a non-destructive chop/slice grid installed on a [`BufferSource`].
+pub const MAX_SLICE_STEPS: usize = 64;
+
+/// Linear micro-fade (~2 ms @ 48 kHz) applied across discontinuous slice jumps
+/// or gated rest boundaries so beat/bar chops and Hot-Cue juggles stay click-free.
+pub const SLICE_FADE_FRAMES: u64 = 96;
+
+/// Maximum per-ply linear gain (`1.5` ≈ +3.5 dB trim headroom inside a ply stack).
+pub const MAX_PLY_GAIN: f32 = 1.5;
+
+/// One of the four DJ stem-kill buses a ply can route through. Plies with
+/// `bus: None` (unsplit full-mix tracks) bypass per-bus stem kills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StemBus {
+    Drums = 0,
+    Bass = 1,
+    Other = 2,
+    Vocals = 3,
+}
+
+impl StemBus {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Non-RT specification of one stem/layer ply loaded or queued onto a deck.
+#[derive(Debug, Clone)]
+pub struct PlySpec {
+    /// Interleaved stereo `[L, R, L, R, …]` at [`crate::SAMPLE_RATE`].
+    pub samples: Vec<f32>,
+    /// Optional DJ stem-kill bus this ply belongs to.
+    pub bus: Option<StemBus>,
+    /// Linear ply gain (`0.0..=MAX_PLY_GAIN`; default `1.0`).
+    pub gain: f32,
+    /// Per-node ply mute (`true` silences this ply independently of [`StemBus`] kills).
+    pub muted: bool,
+}
+
+impl PlySpec {
+    /// Convenience constructor for a single unsplit full-mix track buffer.
+    pub fn full_mix(samples: Vec<f32>) -> Self {
+        PlySpec {
+            samples,
+            bus: None,
+            gain: 1.0,
+            muted: false,
+        }
+    }
+}
+
+/// One step in a non-destructive chop/slice grid over a playback window.
+/// `source_start_frame: None` gates (silences) the step while advancing time by
+/// `len_frames`; `Some(frame)` plays `len_frames` starting at `frame` in the
+/// underlying ply buffer(s).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SliceStep {
+    pub source_start_frame: Option<u64>,
+    pub len_frames: u64,
+}
+
+fn clamp_ply_gain(gain: f32) -> f32 {
+    if !gain.is_finite() {
+        return 1.0;
+    }
+    gain.clamp(0.0, MAX_PLY_GAIN)
+}
+
 /// Clamp a varispeed rate into the widest envelope (`clampRate` in `track.ts`). A
 /// non-finite or non-positive rate falls back to 1.0 (as-recorded).
 pub fn clamp_rate(rate: f64) -> f64 {
@@ -193,15 +269,198 @@ pub struct TrackStatus {
     pub swaps: u32,
 }
 
-/// A clip waiting to take over a playing deck at a frame (the loom's seamless
-/// seam): its buffer, where to enter it, and the frame of the CURRENT track at
-/// which it takes over. Not boxed: moving it out on the swap must not free on
-/// the RT path.
-struct QueuedTrack {
+/// One decoded stem/layer ply stored inside a [`BufferSource`] or [`QueuedTrack`].
+struct PlyBuffer {
     samples: Vec<f32>,
+    frames: u64,
+    bus: Option<StemBus>,
+    gain: f32,
+    muted: bool,
+}
+
+impl PlyBuffer {
+    fn from_spec(mut spec: PlySpec) -> Option<Self> {
+        let frames = whole_frames(&mut spec.samples);
+        if frames == 0 {
+            return None;
+        }
+        Some(PlyBuffer {
+            samples: spec.samples,
+            frames,
+            bus: spec.bus,
+            gain: clamp_ply_gain(spec.gain),
+            muted: spec.muted,
+        })
+    }
+
+    /// Linear-interpolate the stereo frame of this ply at fractional position `p`.
+    /// Out-of-range positions (`p < 0` or `p >= self.frames`, e.g. a shorter ply
+    /// inside a longer stack or a slice pointing past a short ply) read silence.
+    #[inline]
+    fn sample_at(&self, p: f64) -> (f32, f32) {
+        if p < 0.0 || p >= self.frames as f64 || self.frames == 0 {
+            return (0.0, 0.0);
+        }
+        let i = p.floor();
+        let frac = (p - i) as f32;
+        let i0 = i as usize;
+        let last = self.frames as usize - 1;
+
+        let idx0 = i0.min(last);
+        let (l0, r0) = (self.samples[2 * idx0], self.samples[2 * idx0 + 1]);
+        if frac == 0.0 {
+            return (l0, r0);
+        }
+        let idx1 = (i0 + 1).min(last);
+        let (l1, r1) = (self.samples[2 * idx1], self.samples[2 * idx1 + 1]);
+        (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+    }
+}
+
+/// Fixed-capacity inline slice schedule so clearing or swapping a track on the RT
+/// path never touches the heap allocator.
+#[derive(Clone, Copy)]
+struct SliceSchedule {
+    active: bool,
+    /// `None` = remap every ply in the stack; `Some(i)` = remap only ply `i`.
+    target_ply: Option<usize>,
+    window_start_frame: u64,
+    total_len_frames: u64,
+    step_count: usize,
+    steps: [SliceStep; MAX_SLICE_STEPS],
+}
+
+impl SliceSchedule {
+    const fn empty() -> Self {
+        SliceSchedule {
+            active: false,
+            target_ply: None,
+            window_start_frame: 0,
+            total_len_frames: 0,
+            step_count: 0,
+            steps: [SliceStep {
+                source_start_frame: None,
+                len_frames: 0,
+            }; MAX_SLICE_STEPS],
+        }
+    }
+
+    fn from_steps(target_ply: Option<usize>, window_start_frame: u64, steps: &[SliceStep]) -> Self {
+        let mut sched = Self::empty();
+        let mut total = 0u64;
+        let mut count = 0usize;
+        for step in steps.iter().copied() {
+            if step.len_frames == 0 {
+                continue;
+            }
+            if count >= MAX_SLICE_STEPS {
+                break;
+            }
+            sched.steps[count] = step;
+            count += 1;
+            total = total.saturating_add(step.len_frames);
+        }
+        if count > 0 && total > 0 {
+            sched.active = true;
+            sched.target_ply = target_ply;
+            sched.window_start_frame = window_start_frame;
+            sched.total_len_frames = total;
+            sched.step_count = count;
+        }
+        sched
+    }
+
+    /// Map a logical playhead `p` to `(remapped_source_playhead, envelope_gain)`
+    /// (`None` when the step is gated silent). Outside `[window_start, window_end)`,
+    /// returns `Some((p, 1.0))` verbatim.
+    #[inline]
+    fn resolve(&self, p: f64) -> Option<(f64, f32)> {
+        if !self.active || self.step_count == 0 || self.total_len_frames == 0 {
+            return Some((p, 1.0));
+        }
+        let win_start = self.window_start_frame as f64;
+        let win_end = (self.window_start_frame.saturating_add(self.total_len_frames)) as f64;
+        if p < win_start || p >= win_end {
+            return Some((p, 1.0));
+        }
+        let rel = p - win_start;
+        let mut cursor = 0u64;
+        for idx in 0..self.step_count {
+            let step = self.steps[idx];
+            let next_cursor = cursor.saturating_add(step.len_frames);
+            if rel < next_cursor as f64 {
+                let src_start = step.source_start_frame?;
+                let in_step = rel - cursor as f64;
+                let mapped = src_start as f64 + in_step;
+
+                // Check whether the leading and trailing edges of this step are
+                // sample-contiguous with their neighbors; contiguous boundaries get
+                // unity gain (bit-exact passthrough), discontinuous jumps get a 2 ms
+                // click-free micro-fade.
+                let expected_prev_end = if idx == 0 {
+                    Some(self.window_start_frame)
+                } else {
+                    let prev = self.steps[idx - 1];
+                    prev.source_start_frame
+                        .map(|s| s.saturating_add(prev.len_frames))
+                };
+                let contiguous_in = expected_prev_end == Some(src_start);
+
+                let this_end = src_start.saturating_add(step.len_frames);
+                let expected_next_start = if idx + 1 < self.step_count {
+                    self.steps[idx + 1].source_start_frame
+                } else {
+                    Some(self.window_start_frame.saturating_add(self.total_len_frames))
+                };
+                let contiguous_out = expected_next_start == Some(this_end);
+
+                let fade = SLICE_FADE_FRAMES.min(step.len_frames / 2) as f64;
+                let mut gain = 1.0f32;
+                if fade > 0.0 {
+                    if !contiguous_in && in_step < fade {
+                        gain = gain.min((in_step / fade) as f32);
+                    }
+                    let rem = step.len_frames as f64 - in_step;
+                    if !contiguous_out && rem < fade {
+                        gain = gain.min((rem / fade) as f32);
+                    }
+                }
+                return Some((mapped, gain));
+            }
+            cursor = next_cursor;
+        }
+        Some((p, 1.0))
+    }
+}
+
+fn build_ply_array(specs: Vec<PlySpec>) -> ([Option<PlyBuffer>; MAX_PLIES], usize, u64) {
+    let mut plies: [Option<PlyBuffer>; MAX_PLIES] = std::array::from_fn(|_| None);
+    let mut count = 0usize;
+    let mut max_frames = 0u64;
+    for spec in specs {
+        if count >= MAX_PLIES {
+            break;
+        }
+        if let Some(ply) = PlyBuffer::from_spec(spec) {
+            max_frames = max_frames.max(ply.frames);
+            plies[count] = Some(ply);
+            count += 1;
+        }
+    }
+    (plies, count, max_frames)
+}
+
+/// A clip (1..=[`MAX_PLIES`] stacked plies) waiting to take over a playing deck at
+/// a frame (the loom's seamless seam): its buffers, where to enter it, and the
+/// frame of the CURRENT track at which it takes over. Not boxed and fixed-capacity:
+/// moving it out on the swap must not allocate or free on the RT path.
+struct QueuedTrack {
+    plies: [Option<PlyBuffer>; MAX_PLIES],
+    ply_count: usize,
     duration_frames: u64,
     start_frame: f64,
     switch_at: u64,
+    slices: SliceSchedule,
 }
 
 /// Keep whole interleaved frames only (a stray trailing mono sample would make
@@ -212,22 +471,25 @@ fn whole_frames(samples: &mut Vec<f32>) -> u64 {
     frames
 }
 
-/// A decoded track playing on a deck (ADR-0013). Holds the interleaved-stereo f32
-/// buffer at [`crate::SAMPLE_RATE`] (the shell decodes + resamples in Phase 2;
-/// this slice takes decoded 48 k f32), a fractional playhead, the transport
-/// state, the varispeed rate, and an optional loop region.
+/// A decoded track (or multi-ply stem stack) playing on a deck (ADR-0013). Holds
+/// up to [`MAX_PLIES`] interleaved-stereo f32 buffers at [`crate::SAMPLE_RATE`], a
+/// shared fractional playhead, the transport state, the varispeed rate, an optional
+/// loop region, sticky per-deck stem kills, and an optional non-destructive slice
+/// schedule.
 ///
 /// All mutation is non-RT (`&mut`, like `set_eq`/`set_fx`). The RT path is
-/// [`BufferSource::pop_frame`] alone: it only reads the buffer + linear-
-/// interpolates + advances the playhead — no alloc, no lock, no syscall.
+/// [`BufferSource::pop_frame`] alone: it only reads the ply buffers + linear-
+/// interpolates + sums audible plies + advances the playhead — no alloc, no lock,
+/// no syscall.
 pub struct BufferSource {
-    /// Interleaved stereo `[L, R, L, R, …]` at [`crate::SAMPLE_RATE`].
-    samples: Vec<f32>,
-    /// Length in frames (`samples.len() / 2`); cached so the RT path never
-    /// divides.
+    /// Active stacked plies (`0..ply_count` are `Some`).
+    plies: [Option<PlyBuffer>; MAX_PLIES],
+    ply_count: usize,
+    /// Length of the stack in frames (max across active plies); cached so the RT
+    /// path never scans or divides.
     duration_frames: u64,
     /// The fractional playhead in frames. At rate 1.0 it lands on integers and
-    /// the buffer reads verbatim.
+    /// unscaled ply buffers read verbatim.
     playhead: f64,
     /// Whether the transport is rolling. Paused outputs silence, playhead frozen.
     playing: bool,
@@ -243,56 +505,148 @@ pub struct BufferSource {
     pending_slip: f64,
     /// The active loop region in frames (ADR-0015), or `None` for linear.
     loop_region: Option<LoopRegion>,
-    /// The clip queued to take over at its switch frame, or `None`.
+    /// Sticky DJ stem-kill state (`[drums, bass, other, vocals]`). Survives queued
+    /// seam swaps so killing bass/drums mid-transition holds across node boundaries.
+    stem_kills: [bool; STEM_BUS_COUNT],
+    /// Optional non-destructive chop/slice grid over the whole stack or one ply.
+    slices: SliceSchedule,
+    /// The clip stack queued to take over at its switch frame, or `None`.
     next: Option<QueuedTrack>,
-    /// The buffer the last swap replaced, parked so the RT path never frees it;
-    /// the render thread drops it after each block ([`BufferSource::take_retired`]).
-    retired: Option<Vec<f32>>,
+    /// Buffers the last swap replaced, parked inline so the RT path never frees
+    /// them; the render thread drops them after each block ([`BufferSource::take_retired`]).
+    retired: [Option<Vec<f32>>; MAX_PLIES],
     /// Queued hand-overs since load.
     swaps: u32,
 }
 
 impl BufferSource {
-    /// Build a playback source from decoded interleaved-stereo f32 at 48 kHz.
-    /// Starts paused at the top, rate 1.0, no loop — exactly the Web Audio
-    /// `loadTrack` (`trackTransport = { paused, offset: 0 }`, `trackLoop = null`).
-    ///
-    /// Allocates (takes ownership of the buffer) — non-RT, like `create_deck`'s
-    /// ring allocation. An odd-length input is truncated to whole frames.
+    /// Build a playback source from one decoded interleaved-stereo f32 buffer at
+    /// 48 kHz (convenience 1-ply wrapper around [`BufferSource::new_stack`]).
+    /// Starts paused at the top, rate 1.0, no loop.
     pub fn new(samples: Vec<f32>) -> Self {
-        let mut samples = samples;
-        let frames = whole_frames(&mut samples);
+        Self::new_stack(vec![PlySpec::full_mix(samples)])
+    }
+
+    /// Build a multi-ply playback source from up to [`MAX_PLIES`] stacked stem/layer
+    /// plies at 48 kHz. Starts paused at the top, rate 1.0, no loop, no stem kills.
+    pub fn new_stack(specs: Vec<PlySpec>) -> Self {
+        let (plies, ply_count, duration_frames) = build_ply_array(specs);
         BufferSource {
-            samples,
-            duration_frames: frames,
+            plies,
+            ply_count,
+            duration_frames,
             playhead: 0.0,
             playing: false,
             ended: false,
             rate: 1.0,
             pending_slip: 0.0,
             loop_region: None,
+            stem_kills: [false; STEM_BUS_COUNT],
+            slices: SliceSchedule::empty(),
             next: None,
-            retired: None,
+            retired: std::array::from_fn(|_| None),
             swaps: 0,
         }
     }
 
-    /// Queue `samples` (interleaved stereo at [`crate::SAMPLE_RATE`]) to take over
-    /// when the playhead reaches `switch_at`, entering the clip at `start_frame`
-    /// (clamped into it). A second queue replaces the first; an empty clip is
-    /// refused. `seek`, `set_loop` and `clear_loop` keep the queue; a load
-    /// discards it with the source. Non-RT (it may drop a replaced queue).
-    pub fn queue(&mut self, samples: Vec<f32>, start_frame: f64, switch_at: u64) {
-        let mut samples = samples;
-        let frames = whole_frames(&mut samples);
-        if frames == 0 {
+    /// Replace the active ply stack in-place while preserving the current playhead
+    /// (clamped into the new duration), play/pause state, varispeed rate, loop
+    /// region, and stem kills — used when unspinning a playing track into stems or
+    /// updating a paused node's plies without resetting transport. Non-RT.
+    pub fn replace_stack(&mut self, specs: Vec<PlySpec>) {
+        let (plies, ply_count, duration_frames) = build_ply_array(specs);
+        if duration_frames == 0 {
             return;
         }
+        self.plies = plies;
+        self.ply_count = ply_count;
+        self.duration_frames = duration_frames;
+        self.playhead = clamp_offset(self.playhead, duration_frames);
+        if let Some(region) = self.loop_region {
+            if region.end > duration_frames {
+                self.loop_region = None;
+            }
+        }
+        if self.ended && self.playhead < duration_frames as f64 {
+            self.ended = false;
+        }
+    }
+
+    /// Update one ply's linear gain (`0.0..=MAX_PLY_GAIN`) and per-node mute flag
+    /// without disturbing transport. Out-of-range `ply_index` is a no-op. Non-RT.
+    pub fn set_ply_mix(&mut self, ply_index: usize, gain: f32, muted: bool) {
+        if let Some(Some(ply)) = self.plies.get_mut(ply_index) {
+            ply.gain = clamp_ply_gain(gain);
+            ply.muted = muted;
+        }
+    }
+
+    /// Set the deck's sticky DJ stem kills (`[drums, bass, other, vocals]`).
+    /// Persists across queued seam swaps. Non-RT.
+    pub fn set_stem_kills(&mut self, kills: [bool; STEM_BUS_COUNT]) {
+        self.stem_kills = kills;
+    }
+
+    /// Install a non-destructive chop/slice grid over `window_start_frame..` for
+    /// either the whole stack (`target_ply: None`) or one ply (`Some(ply_index)`).
+    /// Passing an empty `steps` slice clears the schedule. Non-RT.
+    pub fn set_slices(
+        &mut self,
+        target_ply: Option<usize>,
+        window_start_frame: u64,
+        steps: &[SliceStep],
+    ) {
+        self.slices = SliceSchedule::from_steps(target_ply, window_start_frame, steps);
+    }
+
+    /// Clear any active non-destructive chop/slice grid, returning immediately to
+    /// linear buffer playback at the current playhead. Non-RT.
+    pub fn clear_slices(&mut self) {
+        self.slices = SliceSchedule::empty();
+    }
+
+    /// Queue `samples` (1-ply full-mix convenience wrapper around
+    /// [`BufferSource::queue_stack`]) to take over when the playhead reaches
+    /// `switch_at`, entering the clip at `start_frame` (clamped into it).
+    pub fn queue(&mut self, samples: Vec<f32>, start_frame: f64, switch_at: u64) {
+        self.queue_stack(vec![PlySpec::full_mix(samples)], start_frame, switch_at);
+    }
+
+    /// Queue a multi-ply stack (`1..=MAX_PLIES`) to take over when the playhead
+    /// reaches `switch_at`, entering the stack at `start_frame` (clamped into its
+    /// duration), with an optional slice schedule pre-attached for the incoming
+    /// node. An empty stack (0 non-empty plies) is refused, leaving any existing
+    /// queue intact. Non-RT.
+    pub fn queue_stack(&mut self, specs: Vec<PlySpec>, start_frame: f64, switch_at: u64) {
+        self.queue_stack_with_slices(specs, start_frame, switch_at, None);
+    }
+
+    /// Like [`BufferSource::queue_stack`] with an optional incoming slice schedule
+    /// `(target_ply, window_start_frame, steps)`. Non-RT.
+    pub fn queue_stack_with_slices(
+        &mut self,
+        specs: Vec<PlySpec>,
+        start_frame: f64,
+        switch_at: u64,
+        incoming_slices: Option<(Option<usize>, u64, &[SliceStep])>,
+    ) {
+        let (plies, ply_count, duration_frames) = build_ply_array(specs);
+        if duration_frames == 0 || ply_count == 0 {
+            return;
+        }
+        let slices = match incoming_slices {
+            Some((target_ply, win_start, steps)) => {
+                SliceSchedule::from_steps(target_ply, win_start, steps)
+            }
+            None => SliceSchedule::empty(),
+        };
         self.next = Some(QueuedTrack {
-            samples,
-            duration_frames: frames,
-            start_frame: clamp_offset(start_frame, frames),
+            plies,
+            ply_count,
+            duration_frames,
+            start_frame: clamp_offset(start_frame, duration_frames),
             switch_at,
+            slices,
         });
     }
 
@@ -301,10 +655,15 @@ impl BufferSource {
         self.next = None;
     }
 
-    /// Hand the buffer the last swap replaced to the caller to drop off the RT
-    /// path. `None` when nothing swapped since the last call.
+    /// Hand one buffer the last swap replaced to the caller to drop off the RT
+    /// path. Call repeatedly until `None` to drain all retired ply buffers.
     pub fn take_retired(&mut self) -> Option<Vec<f32>> {
-        self.retired.take()
+        for slot in self.retired.iter_mut() {
+            if let Some(buf) = slot.take() {
+                return Some(buf);
+            }
+        }
+        None
     }
 
     /// Start (or resume) playback. From the ended state it restarts at the top —
@@ -452,18 +811,28 @@ impl BufferSource {
 
     /// A style-sample window of the track (M15 on a Playback deck): `frames` of
     /// interleaved stereo ending at the audible playhead, or starting there when
-    /// fewer than `min_frames` precede it (the top of the track). Clamped to the
+    /// fewer than `min_frames` precede it (the top of the track). Sums audible
+    /// plies (respecting per-ply gain/mute and sticky stem kills). Clamped to the
     /// buffer; `None` when even that is shorter than `min_frames`. Non-RT (copies).
     pub fn sample_window(&self, frames: usize, min_frames: usize) -> Option<Vec<f32>> {
-        let (start, end) =
-            sample_window_bounds(self.folded_playhead() as usize, frames, min_frames, self.duration_frames as usize)?;
-        Some(self.samples[start * SAMPLES_PER_FRAME..end * SAMPLES_PER_FRAME].to_vec())
+        let (start, end) = sample_window_bounds(
+            self.folded_playhead() as usize,
+            frames,
+            min_frames,
+            self.duration_frames as usize,
+        )?;
+        let mut out = Vec::with_capacity((end - start) * SAMPLES_PER_FRAME);
+        for f in start..end {
+            let (l, r) = self.sample_at(f as f64);
+            out.push(l);
+            out.push(r);
+        }
+        Some(out)
     }
 
-    /// Min/max overview of the buffer across both channels (`trackPeaks` in
-    /// `track.ts`) — the static overview a decoded track can afford that the live
-    /// stream cannot. Buckets cover the buffer evenly; a short final bucket still
-    /// counts. Returns `(min, max)` of length `buckets`. Non-RT (allocates).
+    /// Min/max overview of the summed audible stack across both channels
+    /// (`trackPeaks` in `track.ts`). Buckets cover the buffer evenly; a short final
+    /// bucket still counts. Returns `(min, max)` of length `buckets`. Non-RT.
     pub fn peaks(&self, buckets: usize) -> (Vec<f32>, Vec<f32>) {
         let mut min = vec![0.0f32; buckets];
         let mut max = vec![0.0f32; buckets];
@@ -480,8 +849,7 @@ impl BufferSource {
             let mut lo = f32::INFINITY;
             let mut hi = f32::NEG_INFINITY;
             for f in start..end {
-                let l = self.samples[2 * f];
-                let r = self.samples[2 * f + 1];
+                let (l, r) = self.frame_sum(f);
                 lo = lo.min(l).min(r);
                 hi = hi.max(l).max(r);
             }
@@ -493,17 +861,15 @@ impl BufferSource {
 
     /// **The RT path.** Produce one output stereo frame and advance the playhead
     /// by the varispeed rate, folding through an active loop. Paused or ended:
-    /// silence, playhead frozen. Reads the buffer + linear-interpolates only — no
-    /// alloc, no lock, no syscall.
+    /// silence, playhead frozen. Reads the ply buffers + linear-interpolates + sums
+    /// audible plies only — no alloc, no lock, no syscall.
     ///
-    /// A queued clip takes over when the advance reaches its `switch_at`: this
-    /// frame is still the old track's, the next is the clip's `start_frame` plus
-    /// the overshoot. The check precedes the loop fold and the end park, so a
-    /// seam at the loop end or the exact clip end swaps instead of wrapping or
-    /// going silent. The swap only moves buffers; the old one waits in `retired`.
-    ///
-    /// At rate 1.0 the playhead lands on integers, the interpolation weight is 0,
-    /// and the output is the buffer sample verbatim.
+    /// A queued clip stack takes over when the advance reaches its `switch_at`:
+    /// this frame is still the old track's, the next is the incoming stack's
+    /// `start_frame` plus the overshoot. The check precedes the loop fold and the
+    /// end park, so a seam at the loop end or the exact clip end swaps instead of
+    /// wrapping or going silent. The swap only moves `Vec` headers into `retired`
+    /// (`[Option<Vec<f32>>; MAX_PLIES]`) without freeing on the RT path.
     #[inline]
     pub fn pop_frame(&mut self) -> (f32, f32) {
         if !self.playing || self.ended || self.duration_frames == 0 {
@@ -516,15 +882,32 @@ impl BufferSource {
         // detect the natural end. The bend only changes how fast we move forward.
         let next = self.playhead + self.rate + self.consume_slip();
         if self.next.as_ref().is_some_and(|queued| next >= queued.switch_at as f64) {
-            if let Some(queued) = self.next.take() {
-                // `retired` is always empty here: commands (and so queues) land
-                // between blocks, and the render thread drops it after each one.
-                self.retired = Some(std::mem::replace(&mut self.samples, queued.samples));
+            if let Some(mut queued) = self.next.take() {
+                // Move every outgoing ply's Vec<f32> into a free `retired` slot so
+                // no drop runs on the RT path; the render thread frees `retired`
+                // after each block (`take_retired`).
+                let mut r_idx = 0usize;
+                for slot in self.plies.iter_mut() {
+                    if let Some(old_ply) = slot.take() {
+                        while r_idx < MAX_PLIES && self.retired[r_idx].is_some() {
+                            r_idx += 1;
+                        }
+                        if r_idx < MAX_PLIES {
+                            self.retired[r_idx] = Some(old_ply.samples);
+                            r_idx += 1;
+                        }
+                    }
+                }
+                for i in 0..MAX_PLIES {
+                    self.plies[i] = queued.plies[i].take();
+                }
+                self.ply_count = queued.ply_count;
                 self.duration_frames = queued.duration_frames;
                 self.playhead = clamp_offset(
                     queued.start_frame + (next - queued.switch_at as f64),
                     queued.duration_frames,
                 );
+                self.slices = queued.slices;
                 self.loop_region = None;
                 self.pending_slip = 0.0;
                 self.swaps += 1;
@@ -550,30 +933,63 @@ impl BufferSource {
         frame
     }
 
-    /// Linear-interpolate the stereo frame at a fractional playhead `p`
-    /// (`AudioBufferSourceNode.playbackRate` semantics): the two samples
-    /// bracketing `p` weighted by its fraction. Clamped to the buffer bounds so a
-    /// playhead exactly at the last frame (rate-1.0 wrap edges) reads cleanly.
     #[inline]
-    fn sample_at(&self, p: f64) -> (f32, f32) {
-        let i = p.floor();
-        let frac = (p - i) as f32;
-        let i0 = i as usize;
-        let last = self.duration_frames as usize - 1;
-
-        let (l0, r0) = self.frame(i0.min(last));
-        if frac == 0.0 {
-            // Integer playhead (rate 1.0, or a loop start): verbatim, bit-exact.
-            return (l0, r0);
-        }
-        let (l1, r1) = self.frame((i0 + 1).min(last));
-        (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+    fn ply_is_audible(&self, ply: &PlyBuffer) -> bool {
+        !ply.muted && !ply.bus.is_some_and(|bus| self.stem_kills[bus.index()])
     }
 
-    /// The raw interleaved stereo frame at integer index `i` (caller clamps `i`).
+    /// Sum audible plies at fractional playhead `p`, applying any active slice
+    /// schedule (stack-wide or targeted to one ply). Seeding the accumulator from
+    /// the first audible ply (and eliding `* 1.0`) preserves single-ply IEEE-754
+    /// samples bit-for-bit (including `-0.0`).
     #[inline]
-    fn frame(&self, i: usize) -> (f32, f32) {
-        (self.samples[2 * i], self.samples[2 * i + 1])
+    fn sample_at(&self, p: f64) -> (f32, f32) {
+        let stack_slice = if self.slices.active && self.slices.target_ply.is_none() {
+            match self.slices.resolve(p) {
+                Some(resolved) => Some(resolved),
+                None => return (0.0, 0.0),
+            }
+        } else {
+            None
+        };
+
+        let mut acc: Option<(f32, f32)> = None;
+        for idx in 0..self.ply_count {
+            let Some(ply) = self.plies[idx].as_ref() else {
+                continue;
+            };
+            if !self.ply_is_audible(ply) {
+                continue;
+            }
+            let (ply_p, slice_gain) = if let Some(resolved) = stack_slice {
+                resolved
+            } else if self.slices.active && self.slices.target_ply == Some(idx) {
+                match self.slices.resolve(p) {
+                    Some(resolved) => resolved,
+                    None => continue,
+                }
+            } else {
+                (p, 1.0)
+            };
+
+            let (mut l, mut r) = ply.sample_at(ply_p);
+            let gain = ply.gain * slice_gain;
+            if gain != 1.0 {
+                l *= gain;
+                r *= gain;
+            }
+            acc = Some(match acc {
+                None => (l, r),
+                Some((al, ar)) => (al + l, ar + r),
+            });
+        }
+        acc.unwrap_or((0.0, 0.0))
+    }
+
+    /// Integer-frame sum across audible plies for `peaks` overview computation.
+    #[inline]
+    fn frame_sum(&self, i: usize) -> (f32, f32) {
+        self.sample_at(i as f64)
     }
 }
 
@@ -597,8 +1013,10 @@ pub fn sample_window_bounds(
 }
 
 /// A deck's active source (ADR-0013): the live Magenta stream's ring consumer
-/// (Slices 1–3) or one decoded track. Loading decides the mode — there is no
-/// toggle.
+/// (Slices 1–3) or one decoded track / multi-ply stack. Loading decides the mode —
+/// there is no toggle. Only `DECK_COUNT` (2) instances exist on `Engine`, so
+/// `BufferSource` stays inline to keep RT `pop_frame` free of pointer indirection.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum DeckSource {
     /// The per-deck SPSC ring consumer (the live stream).
     Realtime(crate::ring::RingConsumer),
@@ -1272,5 +1690,192 @@ mod tests {
         }
         assert_eq!(src.status().swaps, 2, "the second hand-over counts once");
         assert_eq!(src.take_retired().map(|buf| buf.len()), Some(600), "the first clip retires in turn");
+    }
+
+    /// (T24) Multi-ply stacks sum sample-accurately with per-ply gain/mute, and
+    /// sticky DJ stem kills (`Drums | Bass | Other | Vocals`) persist across a
+    /// zero-allocation `queue_stack` seam swap.
+    #[test]
+    fn multi_ply_stack_sums_and_holds_stem_kills_across_alloc_free_swap() {
+        let mut src = BufferSource::new_stack(vec![
+            PlySpec {
+                samples: ramp_from(100, 100.0),
+                bus: Some(StemBus::Drums),
+                gain: 1.0,
+                muted: false,
+            },
+            PlySpec {
+                samples: ramp_from(100, 1_000.0),
+                bus: Some(StemBus::Bass),
+                gain: 0.5,
+                muted: false,
+            },
+            PlySpec {
+                samples: ramp_from(100, 10_000.0),
+                bus: Some(StemBus::Vocals),
+                gain: 1.0,
+                muted: true,
+            },
+        ]);
+        // Queue a second 2-ply stack taking over at frame 10; sticky Bass kill
+        // installed before the seam must carry across onto the incoming node.
+        src.queue_stack(
+            vec![
+                PlySpec {
+                    samples: ramp_from(100, 200.0),
+                    bus: Some(StemBus::Drums),
+                    gain: 1.0,
+                    muted: false,
+                },
+                PlySpec {
+                    samples: ramp_from(100, 2_000.0),
+                    bus: Some(StemBus::Bass),
+                    gain: 1.0,
+                    muted: false,
+                },
+            ],
+            0.0,
+            10,
+        );
+        src.play();
+
+        // Frame 0: Drums (100) + 0.5 * Bass (500) = 600; Vocals muted.
+        let (l0, _r0) = src.pop_frame();
+        assert!((l0 - 600.0).abs() < 1e-4, "frame 0 sums Drums + 0.5*Bass, got {l0}");
+
+        // Engage Bass stem kill before the seam at frame 10.
+        src.set_stem_kills([false, true, false, false]);
+        let before = allocator_calls();
+        let mut frames = [0.0f32; 15];
+        for slot in frames.iter_mut() {
+            *slot = src.pop_frame().0;
+        }
+        assert_eq!(
+            allocator_calls(),
+            before,
+            "multi-ply render + seam swap must be 100% allocation-free"
+        );
+        // Frames 1..10 come from stack 1 with Bass killed → Drums only (101..110).
+        for (idx, &val) in frames[..9].iter().enumerate() {
+            let expected = 100.0 + (idx + 1) as f32;
+            assert_eq!(val, expected, "pre-seam frame {} with Bass killed", idx + 1);
+        }
+        // Frames after switch_at=10 come from stack 2 with Bass STILL killed → Drums only (200..206).
+        for (idx, &val) in frames[9..].iter().enumerate() {
+            let expected = 200.0 + idx as f32;
+            assert_eq!(val, expected, "post-seam frame {idx} preserves sticky Bass kill");
+        }
+        // All 3 outgoing plies wait in `retired` and drain cleanly off-RT.
+        let mut retired_count = 0;
+        while src.take_retired().is_some() {
+            retired_count += 1;
+        }
+        assert_eq!(retired_count, 3, "every outgoing ply buffer is parked for off-RT drop");
+    }
+
+    /// (T25) `replace_stack` updates plies in-place without disturbing the rolling
+    /// playhead or varispeed rate (e.g. unspinning a playing track into 4 stems),
+    /// and `set_ply_mix` adjusts per-ply gain/mute live.
+    #[test]
+    fn replace_stack_preserves_transport_and_live_ply_mix() {
+        let mut src = BufferSource::new(ramp_from(200, 10.0));
+        src.play();
+        for _ in 0..25 {
+            src.pop_frame();
+        }
+        assert_eq!(src.status().playhead, 25.0);
+        src.replace_stack(vec![
+            PlySpec {
+                samples: ramp_from(200, 100.0),
+                bus: Some(StemBus::Drums),
+                gain: 1.0,
+                muted: false,
+            },
+            PlySpec {
+                samples: ramp_from(200, 300.0),
+                bus: Some(StemBus::Other),
+                gain: 1.0,
+                muted: false,
+            },
+        ]);
+        assert!(src.status().playing);
+        assert_eq!(src.status().playhead, 25.0);
+        assert_eq!(src.pop_frame().0, (100.0 + 25.0) + (300.0 + 25.0));
+
+        // Live mute ply 1 (`Other`) and boost ply 0 (`Drums`) to 1.5x.
+        src.set_ply_mix(0, 1.5, false);
+        src.set_ply_mix(1, 1.0, true);
+        assert!((src.pop_frame().0 - 1.5 * (100.0 + 26.0)).abs() < 1e-4);
+    }
+
+    /// (T26) Non-destructive slice schedule: contiguous steps pass through
+    /// bit-exactly; reordered, stuttered, and gated steps remap either the whole
+    /// stack or a single targeted ply with zero RT allocations.
+    #[test]
+    fn slice_schedule_stutters_gates_and_targets_single_ply() {
+        // Contiguous 2-step schedule over frames 0..400 is bit-exact passthrough.
+        let mut contiguous = BufferSource::new(ramp_buffer(600));
+        contiguous.set_slices(
+            None,
+            0,
+            &[
+                SliceStep {
+                    source_start_frame: Some(0),
+                    len_frames: 200,
+                },
+                SliceStep {
+                    source_start_frame: Some(200),
+                    len_frames: 200,
+                },
+            ],
+        );
+        contiguous.play();
+        for f in 0..450 {
+            assert_eq!(contiguous.pop_frame().0, f as f32, "contiguous slice frame {f} verbatim");
+        }
+
+        // Single-ply chop on ply 0 (Drums) while ply 1 (Bass) rolls linearly:
+        // step 0 gates Drums (None) for 50 frames; step 1 stutters Drums from frame 0 for 300 frames.
+        let mut stack = BufferSource::new_stack(vec![
+            PlySpec {
+                samples: vec![2.0f32; 600 * SAMPLES_PER_FRAME], // Drums = constant 2.0
+                bus: Some(StemBus::Drums),
+                gain: 1.0,
+                muted: false,
+            },
+            PlySpec {
+                samples: ramp_from(600, 1_000.0), // Bass = 1000 + f
+                bus: Some(StemBus::Bass),
+                gain: 1.0,
+                muted: false,
+            },
+        ]);
+        stack.set_slices(
+            Some(0),
+            0,
+            &[
+                SliceStep {
+                    source_start_frame: None,
+                    len_frames: 50,
+                },
+                SliceStep {
+                    source_start_frame: Some(0),
+                    len_frames: 300,
+                },
+            ],
+        );
+        stack.play();
+        let before = allocator_calls();
+        // During gated step 0 (frames 0..50), Drums is silent and Bass plays 1000..1050.
+        for f in 0..50 {
+            assert_eq!(stack.pop_frame().0, 1_000.0 + f as f32);
+        }
+        // In the middle of step 1 (past the 96-frame micro-fade), Drums (2.0) + Bass (1000 + f) both sound.
+        for _ in 50..200 {
+            stack.pop_frame();
+        }
+        let mid = stack.pop_frame().0; // frame 200
+        assert_eq!(allocator_calls(), before, "slice remap is 100% alloc-free");
+        assert!((mid - (1_200.0 + 2.0)).abs() < 1e-4, "expected Drums + Bass at frame 200, got {mid}");
     }
 }

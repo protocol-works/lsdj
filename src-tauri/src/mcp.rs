@@ -45,7 +45,8 @@ use crate::songs::{
 };
 use crate::midi::notes::NoteSteering;
 use crate::store::{
-    GenerationPatch, InterfaceStore, NoteModeSnap, PadPointSnap, PlayModeSnap, StyleTargetSnap,
+    A2aPatch, A2aRoleArg, GenerationPatch, InterfaceStore, NoteModeSnap, PadPointSnap,
+    PlayModeSnap, StyleTargetSnap,
 };
 use lsdj_engine::host::Host;
 use lsdj_engine::FxKind;
@@ -457,6 +458,26 @@ struct SetGenerationArgs {
     prompt_adherence: Option<f32>,
     /// Note adherence (0–5): how strictly held notes bind while steering. ~2.4 is the tuned default.
     note_adherence: Option<f32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SetA2aArgs {
+    /// Deck index: 0 = A, 1 = B.
+    deck: usize,
+    /// Follow and accompany the opposite deck when it is audible (`true`), or play standalone (`false`).
+    follow: Option<bool>,
+    /// Target accompaniment stem role (`"drums"`, `"bass"`, `"other"`, `"bass+drums"`, `"bass+other"`, `"drums+other"`, `"bass+drums+other"`, or `"auto"`).
+    role: Option<A2aRoleArg>,
+    /// Sampling randomness (0–3; ~1.0 default on MRT3).
+    temperature: Option<f32>,
+    /// Sampling top-k (1–1024; ~30 default on MRT3).
+    top_k: Option<u32>,
+    /// Prompt/style adherence (0–4; ~1.4 default on MRT3).
+    prompt_adherence: Option<f32>,
+    /// Input-audio adherence to the opposite deck (0–2; ~0.6 default on MRT3).
+    input_adherence: Option<f32>,
+    /// Role adherence to the chosen stem role (0–4; ~3.6 default on MRT3).
+    role_adherence: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1174,7 +1195,12 @@ impl McpHandler {
             return "invalid model name".to_string();
         }
         match self.app.state::<Sidecars>().restart(deck, &model) {
-            Ok(()) => format!("deck {deck} switching to model {model}"),
+            Ok(()) => {
+                let engine = self.app.state::<Host>();
+                engine.set_deck_playing(deck, false);
+                engine.flush_deck_ring(deck);
+                format!("deck {deck} switching to model {model}")
+            }
             Err(e) => format!("could not switch deck {deck} to {model}: {e}"),
         }
     }
@@ -1271,6 +1297,48 @@ impl McpHandler {
             },
         );
         format!("deck {deck} generation set")
+    }
+
+    /// Set an MRT3 (`mrt3_base`) realtime deck's live accompaniment config:
+    /// cross-deck follow toggle, target stem role, sampling, and the three A2A
+    /// guidance scales (`cfg_musiccoca`, `cfg_audio`, `cfg_role`).
+    #[tool(
+        description = "Set a realtime deck's Magenta RealTime 3 (`mrt3_base`) live accompaniment \
+                       params; omitted fields stay unchanged. `follow` (true/false) taps the \
+                       opposite deck when audible (320 ms causal sync) or falls back to standalone; \
+                       `role` selects stems ('drums', 'bass', 'other', '+'-combinations, or 'auto'); \
+                       temperature 0–3 (~1.0), top_k 1–1024 (~30), prompt_adherence 0–4 (~1.4), \
+                       input_adherence 0–2 (~0.6), role_adherence 0–4 (~3.6). deck 0 = A, 1 = B."
+    )]
+    async fn set_a2a(
+        &self,
+        Parameters(SetA2aArgs {
+            deck,
+            follow,
+            role,
+            temperature,
+            top_k,
+            prompt_adherence,
+            input_adherence,
+            role_adherence,
+        }): Parameters<SetA2aArgs>,
+    ) -> String {
+        if !valid_deck(deck) {
+            return format!("invalid deck {deck}");
+        }
+        self.app.state::<NoteSteering>().patch_a2a(
+            deck,
+            A2aPatch {
+                follow,
+                role,
+                temperature,
+                top_k,
+                cfg_musiccoca: prompt_adherence,
+                cfg_audio: input_adherence,
+                cfg_role: role_adherence,
+            },
+        );
+        format!("deck {deck} a2a accompaniment set")
     }
 
     /// Set a realtime deck's generation prompt. Routed through the style pad as one

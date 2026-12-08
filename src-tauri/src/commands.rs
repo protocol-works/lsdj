@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use lsdj_engine::host::{Health, Host};
 use lsdj_engine::{
-    EqBand, FxKind, LoopRegion, LoopSlotStatus, TrackStatus, CHANNELS, DECK_COUNT, LOOP_SLOT_COUNT,
-    SAMPLE_RATE,
+    EqBand, FxKind, LoopRegion, LoopSlotStatus, PlySpec, SliceStep, StemBus, TrackStatus,
+    CHANNELS, DECK_COUNT, LOOP_SLOT_COUNT, MAX_PLIES, MAX_SLICE_STEPS, SAMPLE_RATE, STEM_BUS_COUNT,
 };
 
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -41,7 +41,8 @@ use crate::samples::{NewSample, SampleEntry, SampleLibrary};
 use crate::sidecar::{PcmTaps, Sidecars};
 use crate::songs::{NewSong, SongEntry, SongLibrary};
 use crate::store::{
-    GenerationField, GenerationPatch, InterfaceState, InterfaceStore, PerformanceSnap,
+    A2aField, A2aPatch, GenerationField, GenerationPatch, InterfaceState, InterfaceStore,
+    PerformanceSnap,
 };
 
 /// Reject a deck index outside `[0, DECK_COUNT)`. A bad index from the webview is
@@ -855,15 +856,17 @@ pub struct ClipPeaksDto {
     pub duration: f64,
 }
 
-/// The folder a crop-panel command reads from: `"songs"` or `"samples"`.
-fn crop_library_dir<'a>(
-    songs: &'a SongLibrary,
-    samples: &'a SampleLibrary,
+/// The folder a crop-panel / waveform-peaks command reads from: `"songs"`,
+/// `"samples"`, or `"plies"`.
+fn crop_library_dir(
+    songs: &SongLibrary,
+    samples: &SampleLibrary,
     library: &str,
-) -> Result<&'a std::path::Path, String> {
+) -> Result<std::path::PathBuf, String> {
     match library {
-        "songs" => Ok(songs.dir()),
-        "samples" => Ok(samples.dir()),
+        "songs" => Ok(songs.dir().to_path_buf()),
+        "samples" => Ok(samples.dir().to_path_buf()),
+        "plies" => Ok(songs.dir().join(crate::looms::PLIES_DIR)),
         _ => Err(format!("unknown library {library}")),
     }
 }
@@ -876,7 +879,7 @@ fn read_library_clip(
     name: &str,
 ) -> Result<(Vec<u8>, Option<String>), String> {
     let dir = crop_library_dir(songs, samples, library)?;
-    let bytes = library::read_scoped(dir, name, library::MAX_AUDIO_BYTES)?;
+    let bytes = library::read_scoped(&dir, name, library::MAX_AUDIO_BYTES)?;
     let extension = std::path::Path::new(name)
         .extension()
         .and_then(|ext| ext.to_str())
@@ -985,7 +988,7 @@ fn encode_wav_f32(samples: &[f32]) -> Vec<u8> {
 /// webview already lists and fetches bytes with — never a raw path. The shell
 /// resolves, reads, decodes, and analyses; decoded PCM never crosses the IPC
 /// boundary in either direction.
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum TrackSource {
     /// A file directly inside the folder the user picked in the native dialog
@@ -993,6 +996,110 @@ pub enum TrackSource {
     Folder { dir: String, name: String },
     /// A generated song in the library (its registry filename).
     Song { name: String },
+    /// A separated stem or A2A ply WAV in `generated_songs/plies/`.
+    Ply { name: String },
+}
+
+/// DJ stem-kill bus routing for a ply crossing IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StemBusArg {
+    Drums,
+    Bass,
+    Other,
+    Vocals,
+}
+
+impl From<StemBusArg> for StemBus {
+    fn from(arg: StemBusArg) -> Self {
+        match arg {
+            StemBusArg::Drums => StemBus::Drums,
+            StemBusArg::Bass => StemBus::Bass,
+            StemBusArg::Other => StemBus::Other,
+            StemBusArg::Vocals => StemBus::Vocals,
+        }
+    }
+}
+
+fn default_ply_gain() -> f32 {
+    1.0
+}
+
+/// One stem/layer ply specification for multi-ply deck loading, queueing,
+/// submix rendering, or bouncing.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlyLoadSpec {
+    pub source: TrackSource,
+    #[serde(default)]
+    pub bus: Option<StemBusArg>,
+    #[serde(default = "default_ply_gain")]
+    pub gain: f32,
+    #[serde(default)]
+    pub muted: bool,
+    /// Optional cross-timeline tempo scaling ratio (`target_bpm / source_bpm`).
+    #[serde(default)]
+    pub rate_ratio: Option<f64>,
+}
+
+/// One non-destructive chop/slice step in seconds (`None` = gated rest step).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SliceStepArg {
+    pub source_start_seconds: Option<f64>,
+    pub len_seconds: f64,
+}
+
+/// Non-destructive chop/slice schedule crossing IPC (`target_ply: None` = whole
+/// node stack, `Some(index)` = single ply).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SliceScheduleArg {
+    #[serde(default)]
+    pub target_ply: Option<usize>,
+    pub window_start_seconds: f64,
+    pub steps: Vec<SliceStepArg>,
+}
+
+type StitchSliceSteps = (Option<usize>, usize, Vec<(Option<usize>, usize)>);
+
+impl SliceScheduleArg {
+    fn to_engine_steps(&self) -> Option<(Option<usize>, u64, Vec<SliceStep>)> {
+        if !self.window_start_seconds.is_finite() || self.steps.is_empty() {
+            return None;
+        }
+        let rate = SAMPLE_RATE as f64;
+        let win_start = (self.window_start_seconds.max(0.0) * rate).round() as u64;
+        let mut out = Vec::with_capacity(self.steps.len().min(MAX_SLICE_STEPS));
+        for step in self.steps.iter().take(MAX_SLICE_STEPS) {
+            if !step.len_seconds.is_finite() || step.len_seconds <= 0.0 {
+                continue;
+            }
+            let len_frames = (step.len_seconds * rate).round() as u64;
+            if len_frames == 0 {
+                continue;
+            }
+            let src = match step.source_start_seconds {
+                Some(s) if s.is_finite() && s >= 0.0 => Some((s * rate).round() as u64),
+                Some(_) => continue,
+                None => None,
+            };
+            out.push(SliceStep {
+                source_start_frame: src,
+                len_frames,
+            });
+        }
+        (!out.is_empty()).then_some((self.target_ply, win_start, out))
+    }
+
+    fn to_stitch_steps(&self) -> Option<StitchSliceSteps> {
+        let (target, win_start, steps) = self.to_engine_steps()?;
+        let mapped = steps
+            .into_iter()
+            .map(|s| (s.source_start_frame.map(|f| f as usize), s.len_frames as usize))
+            .collect();
+        Some((target, win_start as usize, mapped))
+    }
 }
 
 /// What a track load returns: the numbers the webview's deck state needs.
@@ -1066,21 +1173,122 @@ fn install_track(
     }
 }
 
+fn read_track_source_bytes(
+    songs: &SongLibrary,
+    source: &TrackSource,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    let (bytes, name) = match source {
+        TrackSource::Folder { dir, name } => (read_scoped_audio(dir, name)?, name.as_str()),
+        TrackSource::Song { name } => (songs.read(name)?, name.as_str()),
+        TrackSource::Ply { name } => (songs.read_ply(name)?, name.as_str()),
+    };
+    let extension = std::path::Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    Ok((bytes, extension))
+}
+
 /// Read a scoped track source and run [`analyze_track`] on a `spawn_blocking`
 /// thread: seconds of CPU for a long track, which must block neither the main
 /// thread nor the async runtime. Shared by the load and the queue.
 async fn analyze_source(songs: &SongLibrary, source: TrackSource) -> Result<AnalyzedTrack, String> {
-    let (bytes, name) = match source {
-        TrackSource::Folder { dir, name } => (read_scoped_audio(&dir, &name)?, name),
-        TrackSource::Song { name } => (songs.read(&name)?, name),
-    };
-    let extension = std::path::Path::new(&name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase);
+    let (bytes, extension) = read_track_source_bytes(songs, &source)?;
     tauri::async_runtime::spawn_blocking(move || analyze_track(bytes, extension.as_deref()))
         .await
         .map_err(|e| format!("track analysis failed: {e}"))?
+}
+
+struct AnalyzedPlyStack {
+    plies: Vec<PlySpec>,
+    duration: f64,
+    bpm: Option<f64>,
+    grid: Option<crate::analysis::grid::Beatgrid>,
+    bands: crate::analysis::bands::TrackBands,
+}
+
+struct RawPlyInput {
+    bytes: Vec<u8>,
+    ext: Option<String>,
+    bus: Option<StemBus>,
+    gain: f32,
+    muted: bool,
+    ratio: f64,
+}
+
+fn decode_and_analyze_ply_stack(raw: Vec<RawPlyInput>) -> Result<AnalyzedPlyStack, String> {
+    if raw.is_empty() {
+        return Err("track stack needs at least one ply".to_string());
+    }
+    let mut plies = Vec::with_capacity(raw.len().min(MAX_PLIES));
+    let mut max_frames = 0usize;
+    let mut decoded_for_mix: Vec<(crate::decode::DecodedTrack, f32, bool)> =
+        Vec::with_capacity(raw.len().min(MAX_PLIES));
+    for item in raw.into_iter().take(MAX_PLIES) {
+        let track =
+            crate::decode::decode_to_48k_scaled(item.bytes, item.ext.as_deref(), item.ratio)?;
+        max_frames = max_frames.max(track.frames());
+        plies.push(PlySpec {
+            samples: track.interleaved(),
+            bus: item.bus,
+            gain: item.gain,
+            muted: item.muted,
+        });
+        decoded_for_mix.push((track, item.gain, item.muted));
+    }
+    if max_frames == 0 {
+        return Err("track stack decoded zero audio frames".to_string());
+    }
+    // Build a composite submix of audible plies (falling back to all plies if
+    // every ply starts muted) for beatgrid + 3-band energy analysis.
+    let any_audible = decoded_for_mix.iter().any(|(_, g, m)| !*m && *g > 0.0);
+    let mut mix_l = vec![0.0f32; max_frames];
+    let mut mix_r = vec![0.0f32; max_frames];
+    for (track, gain, muted) in &decoded_for_mix {
+        if any_audible && (*muted || *gain <= 0.0) {
+            continue;
+        }
+        let g = if any_audible { *gain } else { 1.0 };
+        for (i, (&l, &r)) in track.left.iter().zip(&track.right).enumerate() {
+            mix_l[i] += l * g;
+            mix_r[i] += r * g;
+        }
+    }
+    let coarse = crate::analysis::beat::track_bpm(&mix_l, &mix_r, SAMPLE_RATE as f64);
+    let grid = crate::analysis::grid::track_beatgrid(&mix_l, &mix_r, SAMPLE_RATE as f64, coarse);
+    let bands = crate::analysis::bands::track_bands(&mix_l, &mix_r, SAMPLE_RATE as f64);
+    let bpm = grid.map(|g| g.bpm).or(coarse);
+    Ok(AnalyzedPlyStack {
+        plies,
+        duration: max_frames as f64 / SAMPLE_RATE as f64,
+        bpm,
+        grid,
+        bands,
+    })
+}
+
+async fn prepare_ply_stack(
+    songs: &SongLibrary,
+    specs: Vec<PlyLoadSpec>,
+) -> Result<AnalyzedPlyStack, String> {
+    if specs.is_empty() {
+        return Err("track stack needs at least one ply".to_string());
+    }
+    let mut raw = Vec::with_capacity(specs.len().min(MAX_PLIES));
+    for spec in specs.into_iter().take(MAX_PLIES) {
+        let (bytes, ext) = read_track_source_bytes(songs, &spec.source)?;
+        raw.push(RawPlyInput {
+            bytes,
+            ext,
+            bus: spec.bus.map(StemBus::from),
+            gain: spec.gain,
+            muted: spec.muted,
+            ratio: spec.rate_ratio.unwrap_or(1.0),
+        });
+    }
+    tauri::async_runtime::spawn_blocking(move || decode_and_analyze_ply_stack(raw))
+        .await
+        .map_err(|e| format!("ply stack analysis failed: {e}"))?
 }
 
 /// Load a track onto a deck by scoped reference (ADR-0030): the shell reads,
@@ -1148,6 +1356,150 @@ pub async fn queue_track_file(
         bpm: analyzed.bpm,
         grid: analyzed.grid,
     })
+}
+
+/// Load a multi-ply stem/layer stack onto a deck (Loom v2): decodes/resamples up
+/// to [`MAX_PLIES`] scoped song/ply files off the main thread, installs them on
+/// the engine (optionally preserving transport when `preserve_transport` is `true`
+/// so separating stems on a playing node is seamless), and applies any optional chop/slice
+/// grid.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn load_track_stack(
+    state: tauri::State<'_, Host>,
+    feed: tauri::State<'_, AnalysisFeed>,
+    tracks: tauri::State<'_, TrackAnalysis>,
+    songs: tauri::State<'_, SongLibrary>,
+    deck: usize,
+    plies: Vec<PlyLoadSpec>,
+    preserve_transport: Option<bool>,
+    slices: Option<SliceScheduleArg>,
+) -> Result<LoadedTrackDto, String> {
+    if !valid_deck(deck) {
+        return Err("invalid deck".to_string());
+    }
+    let analyzed = prepare_ply_stack(&songs, plies).await?;
+    let preserve = preserve_transport.unwrap_or(false);
+    if !preserve {
+        feed.reset_blocking(deck, state.health().context_frames as f64);
+    }
+    state.load_track_stack(deck, analyzed.plies, preserve);
+    if let Some((target, win_start, steps)) = slices.as_ref().and_then(SliceScheduleArg::to_engine_steps)
+    {
+        state.set_track_slices(deck, target, win_start, steps);
+    } else if preserve {
+        state.clear_track_slices(deck);
+    }
+    state.set_beat_period(deck, analyzed.bpm.map(|b| (60.0 / b) as f32));
+    tracks.set(
+        deck,
+        DeckTrack {
+            bpm: analyzed.bpm,
+            bands: analyzed.bands,
+        },
+    );
+    Ok(LoadedTrackDto {
+        duration: analyzed.duration,
+        bpm: analyzed.bpm,
+        grid: analyzed.grid,
+    })
+}
+
+/// Queue a multi-ply stem/layer stack to take over a playing deck at
+/// `switch_at_seconds`, entering at `start_seconds` (Loom v2 seamless seam).
+/// Sticky per-deck stem kills carry across the seam automatically.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn queue_track_stack(
+    state: tauri::State<'_, Host>,
+    tracks: tauri::State<'_, TrackAnalysis>,
+    songs: tauri::State<'_, SongLibrary>,
+    deck: usize,
+    plies: Vec<PlyLoadSpec>,
+    start_seconds: f64,
+    switch_at_seconds: f64,
+    slices: Option<SliceScheduleArg>,
+) -> Result<LoadedTrackDto, String> {
+    if !valid_deck(deck) {
+        return Err("invalid deck".to_string());
+    }
+    if !(switch_at_seconds.is_finite() && switch_at_seconds >= 0.0) {
+        return Err("invalid switch point".to_string());
+    }
+    let analyzed = prepare_ply_stack(&songs, plies).await?;
+    if !(start_seconds >= 0.0 && start_seconds < analyzed.duration) {
+        return Err("start point outside the track".to_string());
+    }
+    tracks.set_pending(
+        deck,
+        DeckTrack {
+            bpm: analyzed.bpm,
+            bands: analyzed.bands,
+        },
+    );
+    let incoming_slices = slices.as_ref().and_then(SliceScheduleArg::to_engine_steps);
+    state.queue_track_stack(
+        deck,
+        analyzed.plies,
+        start_seconds * SAMPLE_RATE as f64,
+        (switch_at_seconds * SAMPLE_RATE as f64).round() as u64,
+        incoming_slices,
+    );
+    Ok(LoadedTrackDto {
+        duration: analyzed.duration,
+        bpm: analyzed.bpm,
+        grid: analyzed.grid,
+    })
+}
+
+/// Adjust one ply's linear gain (`0..1.5`) and per-node mute flag live on a
+/// Playback deck.
+#[tauri::command]
+pub fn set_deck_ply_mix(
+    state: tauri::State<'_, Host>,
+    deck: usize,
+    ply_index: usize,
+    gain: f32,
+    muted: bool,
+) {
+    if valid_deck(deck) && ply_index < MAX_PLIES {
+        state.set_ply_mix(deck, ply_index, gain, muted);
+    }
+}
+
+/// Set sticky DJ stem kills (`[drums, bass, other, vocals]`) for a deck, updating
+/// both the RT audio engine and the authoritative [`InterfaceStore`].
+#[tauri::command]
+pub fn set_deck_stem_kills(
+    state: tauri::State<'_, Host>,
+    store: tauri::State<'_, InterfaceStore>,
+    deck: usize,
+    kills: [bool; STEM_BUS_COUNT],
+) {
+    if valid_deck(deck) {
+        state.set_stem_kills(deck, kills);
+        store.set_stem_kills(deck, kills);
+    }
+}
+
+/// Install or clear (`schedule: None` or empty `steps`) a non-destructive
+/// chop/slice grid on a Playback deck.
+#[tauri::command]
+pub fn set_deck_slices(
+    state: tauri::State<'_, Host>,
+    deck: usize,
+    schedule: Option<SliceScheduleArg>,
+) {
+    if !valid_deck(deck) {
+        return;
+    }
+    if let Some((target, win_start, steps)) =
+        schedule.as_ref().and_then(SliceScheduleArg::to_engine_steps)
+    {
+        state.set_track_slices(deck, target, win_start, steps);
+    } else {
+        state.clear_track_slices(deck);
+    }
 }
 
 /// Drop the deck's queued track and its pending analysis.
@@ -1507,6 +1859,7 @@ pub fn deck_set_prompt(state: tauri::State<'_, Sidecars>, deck: usize, prompt: S
 #[tauri::command]
 pub async fn deck_set_model(
     state: tauri::State<'_, Sidecars>,
+    engine: tauri::State<'_, Host>,
     deck: usize,
     model: String,
 ) -> Result<(), String> {
@@ -1516,7 +1869,12 @@ pub async fn deck_set_model(
     if model.is_empty() || model.len() > 64 {
         return Err("invalid model name".into());
     }
-    state.restart(deck, &model)
+    state.restart(deck, &model)?;
+    // Silence the deck and flush any buffered PCM from the outgoing model so no
+    // old-model tail plays out across the switch.
+    engine.set_deck_playing(deck, false);
+    engine.flush_deck_ring(deck);
+    Ok(())
 }
 
 /// Embed a captured style sample (M15) into a deck's sidecar. The payload is
@@ -1720,6 +2078,24 @@ pub fn reset_deck_generation(
 ) {
     if valid_deck(deck) {
         notes.reset_generation_field(deck, field);
+    }
+}
+
+/// Edit a deck's MRT3 audio-to-audio accompaniment config (`docs/spike-mrt3.md`):
+/// partial patch merged under the note-steering lock, clamped, forwarded to the
+/// MRT3 worker, and mirrored into the store.
+#[tauri::command]
+pub fn set_deck_a2a(notes: tauri::State<'_, NoteSteering>, deck: usize, patch: A2aPatch) {
+    if valid_deck(deck) {
+        notes.patch_a2a(deck, patch);
+    }
+}
+
+/// Reset one MRT3 accompaniment param to the reference baseline (`DEFAULT_A2A_*`).
+#[tauri::command]
+pub fn reset_deck_a2a(notes: tauri::State<'_, NoteSteering>, deck: usize, field: A2aField) {
+    if valid_deck(deck) {
+        notes.reset_a2a_field(deck, field);
     }
 }
 
@@ -2070,22 +2446,210 @@ pub async fn audition_song_clip(
     Ok(())
 }
 
-/// One slice of a bounce: `start_seconds..end_seconds` of library song `name`.
+/// Persist a separated stem or A2A layer WAV into `generated_songs/plies/` over
+/// binary IPC (`[u32 LE stem-hint len][stem-hint utf-8][WAV bytes]`) and return
+/// its plain filename for `TrackSource::Ply`.
+#[tauri::command]
+pub async fn save_loom_ply(
+    library: tauri::State<'_, SongLibrary>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let payload = raw_payload(&request)?;
+    let hint_len = read_u32_le(payload, 0).ok_or("ply payload too short")? as usize;
+    let hint_end = 4 + hint_len;
+    let hint_bytes = payload.get(4..hint_end).ok_or("ply stem hint truncated")?;
+    let stem_hint =
+        std::str::from_utf8(hint_bytes).map_err(|e| format!("bad ply stem hint: {e}"))?;
+    library.save_ply(stem_hint, &payload[hint_end..])
+}
+
+/// Read one ply WAV from `generated_songs/plies/` as binary (`ipc::Response`).
+#[tauri::command]
+pub async fn read_loom_ply(
+    library: tauri::State<'_, SongLibrary>,
+    name: String,
+) -> Result<tauri::ipc::Response, String> {
+    library.read_ply(&name).map(tauri::ipc::Response::new)
+}
+
+/// Move one ply WAV in `generated_songs/plies/` to the OS Trash.
+#[tauri::command]
+pub async fn delete_loom_ply(
+    library: tauri::State<'_, SongLibrary>,
+    name: String,
+) -> Result<(), String> {
+    library.delete_ply(&name)
+}
+
+/// Render `start_seconds..end_seconds` (`None` = to end) of a multi-ply submix
+/// (summing unmuted `plies` with their `gain` and `rate_ratio`) into a 16-bit
+/// stereo PCM WAV at `sample_rate` (`48_000` default for MRT3 / stem separation,
+/// or `44_100` for SA3 init audio) without shipping raw PCM across IPC.
+#[tauri::command]
+pub async fn loom_submix_clip(
+    songs: tauri::State<'_, SongLibrary>,
+    plies: Vec<PlyLoadSpec>,
+    start_seconds: f64,
+    end_seconds: Option<f64>,
+    sample_rate: Option<u32>,
+) -> Result<tauri::ipc::Response, String> {
+    if !start_seconds.is_finite() || start_seconds < 0.0 {
+        return Err("start_seconds must be 0 or more".to_string());
+    }
+    if end_seconds.is_some_and(|e| !e.is_finite() || e <= start_seconds) {
+        return Err("end_seconds must be after start_seconds".to_string());
+    }
+    let target_rate = match sample_rate.unwrap_or(SAMPLE_RATE) {
+        44_100 => 44_100,
+        48_000 => 48_000,
+        other => return Err(format!("unsupported submix sample rate {other}")),
+    };
+    let active: Vec<PlyLoadSpec> = plies
+        .into_iter()
+        .filter(|p| !p.muted && p.gain > 0.0)
+        .take(MAX_PLIES)
+        .collect();
+    if active.is_empty() {
+        return Err("submix needs at least one audible ply".to_string());
+    }
+    let mut raw = Vec::with_capacity(active.len());
+    for spec in active {
+        let (bytes, ext) = read_track_source_bytes(&songs, &spec.source)?;
+        raw.push((bytes, ext, spec.gain, spec.rate_ratio.unwrap_or(1.0)));
+    }
+    let wav = tauri::async_runtime::spawn_blocking(move || {
+        let mut decoded = Vec::with_capacity(raw.len());
+        for (bytes, ext, gain, ratio) in raw {
+            let track = crate::decode::decode_to_48k_scaled(bytes, ext.as_deref(), ratio)?;
+            decoded.push((track, gain));
+        }
+        let mixed = crate::stitch::mix_plies(&decoded)?;
+        let (first, last) =
+            crate::looms::audition_frames(start_seconds, end_seconds, mixed.frames())?;
+        let cut_l = &mixed.left[first..last];
+        let cut_r = &mixed.right[first..last];
+        let final_track = if target_rate == SAMPLE_RATE {
+            crate::decode::DecodedTrack {
+                left: cut_l.to_vec(),
+                right: cut_r.to_vec(),
+            }
+        } else {
+            crate::decode::resample(cut_l, cut_r, SAMPLE_RATE, target_rate)?
+        };
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: target_rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut cursor = std::io::Cursor::new(Vec::with_capacity(final_track.frames() * 4 + 44));
+        let mut writer = hound::WavWriter::new(&mut cursor, spec)
+            .map_err(|e| format!("cannot write submix clip: {e}"))?;
+        for (&l, &r) in final_track.left.iter().zip(&final_track.right) {
+            for s in [l, r] {
+                let pcm = (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                writer
+                    .write_sample(pcm)
+                    .map_err(|e| format!("cannot write submix clip: {e}"))?;
+            }
+        }
+        writer
+            .finalize()
+            .map_err(|e| format!("cannot write submix clip: {e}"))?;
+        Ok::<Vec<u8>, String>(cursor.into_inner())
+    })
+    .await
+    .map_err(|e| format!("submix failed: {e}"))??;
+    Ok(tauri::ipc::Response::new(wav))
+}
+
+/// Cue `start_seconds..end_seconds` (`None` = to end) of a multi-ply stack (or a
+/// single soloed ply) in the headphones, looping like [`audition_song_clip`].
+#[tauri::command]
+pub async fn audition_ply_stack(
+    state: tauri::State<'_, Host>,
+    songs: tauri::State<'_, SongLibrary>,
+    plies: Vec<PlyLoadSpec>,
+    start_seconds: f64,
+    end_seconds: Option<f64>,
+) -> Result<(), String> {
+    let active: Vec<PlyLoadSpec> = plies
+        .into_iter()
+        .filter(|p| !p.muted && p.gain > 0.0)
+        .take(MAX_PLIES)
+        .collect();
+    if active.is_empty() {
+        return Err("nothing audible to cue".to_string());
+    }
+    let mut raw = Vec::with_capacity(active.len());
+    for spec in active {
+        let (bytes, ext) = read_track_source_bytes(&songs, &spec.source)?;
+        raw.push((
+            bytes,
+            ext,
+            spec.bus.map(StemBus::from),
+            spec.gain,
+            spec.rate_ratio.unwrap_or(1.0),
+        ));
+    }
+    let specs = tauri::async_runtime::spawn_blocking(move || {
+        let mut decoded = Vec::with_capacity(raw.len());
+        let mut max_frames = 0usize;
+        for (bytes, ext, bus, gain, ratio) in raw {
+            let track = crate::decode::decode_to_48k_scaled(bytes, ext.as_deref(), ratio)?;
+            max_frames = max_frames.max(track.frames());
+            decoded.push((track, bus, gain));
+        }
+        let (first, last) = crate::looms::audition_frames(start_seconds, end_seconds, max_frames)?;
+        let mut out = Vec::with_capacity(decoded.len());
+        for (track, bus, gain) in decoded {
+            if first >= track.frames() {
+                continue;
+            }
+            let end = last.min(track.frames());
+            let samples: Vec<f32> = track.left[first..end]
+                .iter()
+                .zip(&track.right[first..end])
+                .flat_map(|(&l, &r)| [l, r])
+                .collect();
+            out.push(PlySpec {
+                samples,
+                bus,
+                gain,
+                muted: false,
+            });
+        }
+        Ok::<Vec<PlySpec>, String>(out)
+    })
+    .await
+    .map_err(|e| format!("cue decode failed: {e}"))??;
+    state.audition_play_stack(specs);
+    Ok(())
+}
+
+/// One slice of a bounce: `start_seconds..end_seconds` of either library song
+/// `name` (v1 single-file path) or a multi-ply stack `plies` + optional `slices`
+/// (v2 multi-ply / chopped node path).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StitchPart {
+    #[serde(default)]
     pub name: String,
     pub start_seconds: f64,
     pub end_seconds: f64,
+    #[serde(default)]
+    pub plies: Vec<PlyLoadSpec>,
+    #[serde(default)]
+    pub slices: Option<SliceScheduleArg>,
 }
 
 /// The longest prompt a bounce records: the deck's generate-prompt cap.
 const MAX_BOUNCE_PROMPT_CHARS: usize = 32_000;
 
-/// Bounce a loom path (plan decision 14): stitch `parts` of library songs into one
-/// new song titled `title`, recording `prompt` (the path's node prompts). The shell
-/// reads each part scoped to the songs folder, decodes, stitches and writes off the
-/// main thread (see [`crate::stitch`]); only the new row crosses IPC.
+/// Bounce a loom path (plan decision 14): stitch `parts` of library songs / ply
+/// stacks into one new song titled `title`, recording `prompt` (the path's node
+/// prompts). The shell reads each part scoped to the songs/plies folder, decodes,
+/// mixes plies + slices, stitches and writes off the main thread.
 #[tauri::command]
 pub async fn stitch_songs(
     app: tauri::AppHandle,
@@ -2099,16 +2663,43 @@ pub async fn stitch_songs(
     let handle = app.clone();
     let entry = tauri::async_runtime::spawn_blocking(move || {
         let songs = handle.state::<SongLibrary>();
-        // ponytail: every part is decoded at once (≈ 1.5 GB at the 30-minute cap);
-        // decode and append part by part if long bounces run short of memory.
         let tracks = parts
             .iter()
             .map(|part| {
-                let extension = std::path::Path::new(&part.name)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .map(str::to_ascii_lowercase);
-                crate::decode::decode_to_48k(songs.read(&part.name)?, extension.as_deref())
+                let mut mixed = if part.plies.is_empty() {
+                    let extension = std::path::Path::new(&part.name)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(str::to_ascii_lowercase);
+                    crate::decode::decode_to_48k(songs.read(&part.name)?, extension.as_deref())?
+                } else {
+                    let slice_spec = part.slices.as_ref().and_then(SliceScheduleArg::to_stitch_steps);
+                    let mut decoded_plies = Vec::new();
+                    for (idx, ply) in part.plies.iter().take(MAX_PLIES).enumerate() {
+                        if ply.muted || ply.gain <= 0.0 {
+                            continue;
+                        }
+                        let (bytes, ext) = read_track_source_bytes(&songs, &ply.source)?;
+                        let mut track = crate::decode::decode_to_48k_scaled(
+                            bytes,
+                            ext.as_deref(),
+                            ply.rate_ratio.unwrap_or(1.0),
+                        )?;
+                        if let Some((Some(target_idx), win_start, ref steps)) = slice_spec {
+                            if target_idx == idx {
+                                track = crate::stitch::apply_slices(&track, win_start, steps);
+                            }
+                        }
+                        decoded_plies.push((track, ply.gain));
+                    }
+                    crate::stitch::mix_plies(&decoded_plies)?
+                };
+                if let Some((None, win_start, ref steps)) =
+                    part.slices.as_ref().and_then(SliceScheduleArg::to_stitch_steps)
+                {
+                    mixed = crate::stitch::apply_slices(&mixed, win_start, steps);
+                }
+                Ok::<crate::decode::DecodedTrack, String>(mixed)
             })
             .collect::<Result<Vec<_>, String>>()?;
         let spans: Vec<_> = tracks

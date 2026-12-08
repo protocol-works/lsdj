@@ -37,6 +37,7 @@ import {
   type DeckId,
   type LoadedTrack,
   type OutputDevice,
+  type SliceScheduleDto,
   type StatsHandler,
 } from './types'
 import type { FxKind } from './fx'
@@ -149,7 +150,7 @@ export function subscribeLibraryChanged(
 // --- Model manager (issue #43) ---------------------------------------------
 
 /** A model family the manager installs (Rust `models::Family`). */
-export type ModelFamily = 'magenta' | 'sa3' | 'lora'
+export type ModelFamily = 'magenta' | 'sa3' | 'stems' | 'lora'
 
 /** One installed Magenta model in `model_status` (serde camelCase). */
 export type InstalledModel = {
@@ -201,6 +202,12 @@ export type ModelStatus = {
     pinnedSource: Sa3Source
     /** The installed checkout differs from the pin (or is unstamped) — offer an update. */
     updateAvailable: boolean
+  }
+  /** Pure-MLX stem separation models (`htdemucs`, `htdemucs_ft`, `htdemucs_6s`, `mel_roformer`). */
+  stems?: {
+    modelsDir: string
+    installable: string[]
+    installed: { name: string; sizeBytes: number }[]
   }
   /** The installed SA3 LoRA adapters (issue #66), sorted by name. */
   loras: LoraAdapter[]
@@ -307,6 +314,57 @@ export function subscribeModelProgress(onProgress: (p: ModelProgress) => void): 
 /** A Color FX kind as it appears in the store snapshot (the camelCase wire value). */
 export type FxKindSnap = 'filter' | 'dubEcho' | 'space' | 'crush' | 'noise' | 'sweep'
 
+/** Canonical non-empty stem-role combinations for Magenta RealTime 3 (`mrt3_base`). */
+export type A2aRole =
+  | 'bass'
+  | 'drums'
+  | 'other'
+  | 'bass+drums'
+  | 'bass+other'
+  | 'drums+other'
+  | 'bass+drums+other'
+
+/** Wire argument for setting or clearing (`'auto'`) an MRT3 target role. */
+export type A2aRoleArg = A2aRole | 'auto'
+
+/** A deck's MRT3 audio-to-audio accompaniment config and live follow status. */
+export type A2aConfig = {
+  follow: boolean
+  followingLive: boolean
+  role: A2aRole | null
+  temperature: number
+  topK: number
+  cfgMusiccoca: number
+  cfgAudio: number
+  cfgRole: number
+}
+
+/** Partial patch for `set_deck_a2a`. */
+export type A2aPatch = {
+  follow?: boolean
+  role?: A2aRoleArg
+  temperature?: number
+  topK?: number
+  cfgMusiccoca?: number
+  cfgAudio?: number
+  cfgRole?: number
+}
+
+/** One MRT3 numeric param named for `reset_deck_a2a`. */
+export type A2aField =
+  | 'temperature'
+  | 'topK'
+  | 'cfgMusiccoca'
+  | 'cfgAudio'
+  | 'cfgRole'
+
+/** Whether `model` uses the Magenta RealTime 3 audio-to-audio accompaniment
+ * architecture (`MagentaRTSystemA2AMlxfn`). Mirrors `is_a2a_model` in Rust and
+ * Python. */
+export function isA2aModel(model: string | null | undefined): boolean {
+  return Boolean(model && model.startsWith('mrt3'))
+}
+
 /** One deck's state in the store: the mixer channel plus the realtime read-backs
  * the store mirrors (model / playing). */
 export type DeckSnap = {
@@ -386,6 +444,10 @@ export type DeckSnap = {
     cfgMusiccoca: number
     cfgNotes: number
   }
+  /** MRT3 audio-to-audio accompaniment config and live cross-deck follow
+   * status. Optional so older test fixtures omit it; the shell snapshot always
+   * carries it. */
+  a2a?: A2aConfig
   /** The deck's live beat analysis (ADR-0025), written by the shell's analysis
    * thread at most ~once per second. `bpm` is the honesty-gated readout (null =
    * blank, the feature); `liveBeat` the phase clock (anchor in pushed frames
@@ -405,6 +467,8 @@ export type DeckSnap = {
   /** The deck's hardware SHIFT held-state, written by the native translator
    * (the origin). */
   shiftHeld: boolean
+  /** Sticky DJ stem kills (`[drums, bass, other, vocals]`) for multi-ply stacks. */
+  stemKills?: [boolean, boolean, boolean, boolean]
 }
 
 /** The authoritative interface state the webview projects (mirrors Rust
@@ -646,6 +710,27 @@ export function setDeckGeneration(deck: number, patch: Partial<Generation>): voi
 export function resetDeckGeneration(deck: number, field: GenerationField): void {
   flushIntents()
   void invoke('reset_deck_generation', { deck, field }).catch(() => {})
+}
+
+/** Edit a deck's MRT3 audio-to-audio accompaniment config with a partial patch.
+ * Discrete toggles (`follow`, `role`) flush immediately; continuous slider
+ * drags coalesce per field like `setDeckGeneration`. */
+export function setDeckA2a(deck: number, patch: A2aPatch): void {
+  if (patch.follow !== undefined || patch.role !== undefined) {
+    flushIntents()
+    void invoke('set_deck_a2a', { deck, patch }).catch(() => {})
+    return
+  }
+  const fields = Object.keys(patch).sort().join(',')
+  coalesceIntent(`set_deck_a2a:${deck}:${fields}`, () => {
+    void invoke('set_deck_a2a', { deck, patch }).catch(() => {})
+  })
+}
+
+/** Reset one MRT3 accompaniment param to the shell's reference baseline. */
+export function resetDeckA2a(deck: number, field: A2aField): void {
+  flushIntents()
+  void invoke('reset_deck_a2a', { deck, field }).catch(() => {})
 }
 
 // Coalesce high-rate intents to ~one invoke per animation frame, like the
@@ -1124,13 +1209,22 @@ export function createNativeEngine(): AudioEngine {
         const loaded: { duration: number; bpm: number | null; grid: LoadedTrack['grid'] } =
           source.kind === 'bytes'
             ? await invoke('load_track_bytes', framePayloadBytes([deck], source.wav))
-            : await invoke('load_track_file', {
-                deck,
-                source:
-                  source.kind === 'folder'
-                    ? { kind: 'folder', dir: source.dir, name: source.name }
-                    : { kind: 'song', name: source.name },
-              })
+            : source.kind === 'stack'
+              ? await invoke('load_track_stack', {
+                  deck,
+                  plies: source.plies,
+                  preserveTransport: source.preserveTransport ?? false,
+                  slices: source.slices ?? null,
+                })
+              : await invoke('load_track_file', {
+                  deck,
+                  source:
+                    source.kind === 'folder'
+                      ? { kind: 'folder', dir: source.dir, name: source.name }
+                      : source.kind === 'ply'
+                        ? { kind: 'ply', name: source.name }
+                        : { kind: 'song', name: source.name },
+                })
         // The summaries the strip and overview read, fetched once and cached
         // (the raw PCM never crosses).
         const bands = await fetchTrackBands(deck)
@@ -1148,7 +1242,16 @@ export function createNativeEngine(): AudioEngine {
       queueTrack: (source, startSeconds, switchAtSeconds) => {
         // The in-memory take is never a loom node; only library references queue.
         if (source.kind === 'bytes') {
-          return Promise.reject(new Error('queue_track_file takes a folder or song source'))
+          return Promise.reject(new Error('queue_track_file takes a folder, song, ply, or stack source'))
+        }
+        if (source.kind === 'stack') {
+          return invoke<Pick<LoadedTrack, 'duration' | 'bpm' | 'grid'>>('queue_track_stack', {
+            deck,
+            plies: source.plies,
+            startSeconds,
+            switchAtSeconds,
+            slices: source.slices ?? null,
+          })
         }
         return invoke<Pick<LoadedTrack, 'duration' | 'bpm' | 'grid'>>('queue_track_file', {
           deck,
@@ -1250,4 +1353,30 @@ export function createNativeEngine(): AudioEngine {
       invoke<string>('start_recording', { folder, name }),
     stopRecording: () => invoke('stop_recording'),
   }
+}
+
+/** Adjust one ply's linear gain (`0..1.5`) and mute state live on a deck. */
+export function setDeckPlyMix(
+  deckId: DeckId,
+  plyIndex: number,
+  gain: number,
+  muted: boolean,
+): void {
+  const deck = DECK_INDEX[deckId]
+  void invoke('set_deck_ply_mix', { deck, plyIndex, gain, muted }).catch(() => {})
+}
+
+/** Update sticky DJ stem kills (`[drums, bass, other, vocals]`) for a deck. */
+export function setDeckStemKills(
+  deckId: DeckId,
+  kills: [boolean, boolean, boolean, boolean],
+): void {
+  const deck = DECK_INDEX[deckId]
+  void invoke('set_deck_stem_kills', { deck, kills }).catch(() => {})
+}
+
+/** Install or clear (`null`) a non-destructive chop/slice grid on a deck. */
+export function setDeckSlices(deckId: DeckId, schedule: SliceScheduleDto | null): void {
+  const deck = DECK_INDEX[deckId]
+  void invoke('set_deck_slices', { deck, schedule }).catch(() => {})
 }

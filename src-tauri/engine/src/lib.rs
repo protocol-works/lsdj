@@ -51,7 +51,10 @@ pub use loops::{
     GENERATED_LOOP_MIN_SECONDS, LOOP_SLOT_COUNT, MIN_LOOP_SECONDS, MIN_STYLE_SAMPLE_SECONDS,
     STYLE_SAMPLE_SECONDS,
 };
-pub use playback::{LoopRegion, TrackStatus};
+pub use playback::{
+    LoopRegion, PlySpec, SliceStep, StemBus, TrackStatus, MAX_PLIES, MAX_PLY_GAIN,
+    MAX_SLICE_STEPS, SLICE_FADE_FRAMES, STEM_BUS_COUNT,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod device;
@@ -100,6 +103,19 @@ pub const PREBUFFER_FRAMES: usize = (PREBUFFER_SECS * SAMPLE_RATE as f64) as usi
 /// off the RT path.
 pub const HISTORY_SECS: usize = 30;
 pub const HISTORY_FRAMES: usize = HISTORY_SECS * SAMPLE_RATE as usize;
+
+/// One MRT3 codec step in stereo frames (40 ms @ 48 kHz = 1 920 frames).
+pub const A2A_STEP_FRAMES: usize = 1_920;
+/// MRT3's causal anticipation offset in stereo frames (8 steps = 320 ms = 15 360
+/// frames): step `i` conditioned on source frame `i - 8` predicts accompaniment
+/// aligned with source frame `i`.
+pub const A2A_ANTICIPATION_FRAMES: usize = 8 * A2A_STEP_FRAMES;
+/// Prebuffer high-water mark in stereo frames during live A2A accompaniment
+/// (2 steps = 80 ms): the 320 ms anticipation budget holds ~4–6 frames of playout
+/// cushion in steady state rather than the free-running 1.5 s lead.
+pub const A2A_PREBUFFER_FRAMES: usize = 2 * A2A_STEP_FRAMES;
+/// Cross-deck A2A tap ring capacity in stereo frames (1 s @ 48 kHz).
+pub const A2A_TAP_RING_FRAMES: usize = SAMPLE_RATE as usize;
 
 /// Identifies a deck. Slice 1 has exactly [`DECK_COUNT`] decks; `DeckId` is a
 /// thin index newtype so callers don't pass bare `usize`s and later slices can
@@ -206,6 +222,13 @@ pub struct Engine {
     /// after the cue/master blend so it stays audible in the phones wherever the
     /// cue knob sits. Built off the RT path (`audition_play`); `render` only reads.
     audition: Option<BufferSource>,
+    /// Per-deck cross-deck A2A tap producers (MRT3): when `a2a_taps[d]` is `Some`,
+    /// `render_inner` pushes every rendered pre-EQ/FX stereo frame of the opposite
+    /// deck (`1 - d`) into it wait-free so deck `d`'s MRT3 sidecar accompanies it.
+    a2a_taps: Vec<Option<rtrb::Producer<f32>>>,
+    /// Sticky per-deck DJ stem kills (`[drums, bass, other, vocals]`) preserved
+    /// across track loads as well as queued seam swaps.
+    stem_kills: [[bool; STEM_BUS_COUNT]; DECK_COUNT],
     graph: MixGraph,
     telemetry: Arc<Telemetry>,
 }
@@ -220,6 +243,8 @@ impl Engine {
             parked_rings: (0..DECK_COUNT).map(|_| None).collect(),
             loops: (0..DECK_COUNT).map(|_| LoopBank::new()).collect(),
             audition: None,
+            a2a_taps: (0..DECK_COUNT).map(|_| None).collect(),
+            stem_kills: [[false; STEM_BUS_COUNT]; DECK_COUNT],
             graph: MixGraph::new(),
             telemetry: Arc::new(Telemetry::new()),
         }
@@ -403,11 +428,16 @@ impl Engine {
     /// (it sounds until explicitly stopped). Never touches the master. Non-RT (the
     /// buffer allocation lands here, off the render thread — `render` only reads).
     pub fn audition_play(&mut self, samples: Vec<f32>) {
-        let mut source = BufferSource::new(samples);
+        self.audition_play_stack(vec![PlySpec::full_mix(samples)]);
+    }
+
+    /// Audition a multi-ply stem stack @ 48 k into the HEADPHONE/cue feed
+    /// (ADR-0027), looping the whole window until [`Engine::audition_stop`].
+    /// Non-RT.
+    pub fn audition_play_stack(&mut self, plies: Vec<PlySpec>) {
+        let mut source = BufferSource::new_stack(plies);
         source.play();
         let len = source.status().duration_frames;
-        // Loop the whole buffer so the preview keeps sounding; a near-empty buffer
-        // can't install a region (then it just plays out once and goes silent).
         if len > 0 {
             source.set_loop(0, len);
         }
@@ -438,8 +468,34 @@ impl Engine {
     /// # Panics
     /// Panics if `deck_index >= DECK_COUNT` (a caller programming error).
     pub fn load_track(&mut self, deck_index: usize, samples: Vec<f32>) {
+        self.load_track_stack(deck_index, vec![PlySpec::full_mix(samples)], false);
+    }
+
+    /// Load a multi-ply stem/layer stack onto a deck, switching it to Playback mode
+    /// and parking its live ring (ADR-0013), or — when `preserve_transport` is `true`
+    /// and the deck is already in Playback — replacing the active ply stack in-place
+    /// while keeping playhead, play/pause, rate, and loop intact. Re-applies the
+    /// deck's sticky [`StemBus`] kills. Non-RT.
+    ///
+    /// # Panics
+    /// Panics if `deck_index >= DECK_COUNT`.
+    pub fn load_track_stack(
+        &mut self,
+        deck_index: usize,
+        plies: Vec<PlySpec>,
+        preserve_transport: bool,
+    ) {
         assert!(deck_index < DECK_COUNT, "deck index {deck_index} out of range");
-        let source = BufferSource::new(samples);
+        let kills = self.stem_kills[deck_index];
+        if preserve_transport {
+            if let Some(DeckSource::Playback(track)) = self.decks[deck_index].as_mut() {
+                track.replace_stack(plies);
+                track.set_stem_kills(kills);
+                return;
+            }
+        }
+        let mut source = BufferSource::new_stack(plies);
+        source.set_stem_kills(kills);
         match self.decks[deck_index].take() {
             // Park the live ring (kept, not destroyed) so `unload_track` restores
             // it. Its producer keeps feeding; the engine just stops draining it.
@@ -556,6 +612,90 @@ impl Engine {
         }
     }
 
+    /// Queue a multi-ply stem stack to take over the deck's track when its playhead
+    /// reaches `switch_at` (frames of the current track), entering the stack at
+    /// `start_frame`, optionally pre-attaching a non-destructive slice schedule for
+    /// the incoming node. Sticky deck stem kills carry across the seam automatically.
+    /// Non-RT.
+    ///
+    /// # Panics
+    /// Panics if `deck_index >= DECK_COUNT`.
+    pub fn queue_track_stack(
+        &mut self,
+        deck_index: usize,
+        plies: Vec<PlySpec>,
+        start_frame: f64,
+        switch_at: u64,
+        incoming_slices: Option<(Option<usize>, u64, &[SliceStep])>,
+    ) {
+        if let Some(track) = self.track_mut(deck_index) {
+            track.queue_stack_with_slices(plies, start_frame, switch_at, incoming_slices);
+        }
+    }
+
+    /// Adjust one ply's linear gain (`0.0..=MAX_PLY_GAIN`) and per-node mute flag
+    /// live on a Playback deck. A no-op off Playback or if `ply_index` is out of
+    /// range. Non-RT.
+    ///
+    /// # Panics
+    /// Panics if `deck_index >= DECK_COUNT`.
+    pub fn set_ply_mix(&mut self, deck_index: usize, ply_index: usize, gain: f32, muted: bool) {
+        if let Some(track) = self.track_mut(deck_index) {
+            track.set_ply_mix(ply_index, gain, muted);
+        }
+    }
+
+    /// Set all four sticky DJ stem kills (`[drums, bass, other, vocals]`) for a
+    /// deck. Stored on the engine as well as any active [`BufferSource`] so kills
+    /// persist across both seam swaps and track loads. Non-RT.
+    ///
+    /// # Panics
+    /// Panics if `deck_index >= DECK_COUNT`.
+    pub fn set_stem_kills(&mut self, deck_index: usize, kills: [bool; STEM_BUS_COUNT]) {
+        assert!(deck_index < DECK_COUNT, "deck index {deck_index} out of range");
+        self.stem_kills[deck_index] = kills;
+        if let Some(track) = self.track_mut(deck_index) {
+            track.set_stem_kills(kills);
+        }
+    }
+
+    /// Read a deck's sticky DJ stem kills (`[drums, bass, other, vocals]`).
+    ///
+    /// # Panics
+    /// Panics if `deck_index >= DECK_COUNT`.
+    pub fn stem_kills(&self, deck_index: usize) -> [bool; STEM_BUS_COUNT] {
+        assert!(deck_index < DECK_COUNT, "deck index {deck_index} out of range");
+        self.stem_kills[deck_index]
+    }
+
+    /// Install a non-destructive chop/slice grid on a Playback deck (`target_ply:
+    /// None` = stack-wide, `Some(i)` = ply `i` only). Passing empty `steps` clears
+    /// the grid. Non-RT.
+    ///
+    /// # Panics
+    /// Panics if `deck_index >= DECK_COUNT`.
+    pub fn set_track_slices(
+        &mut self,
+        deck_index: usize,
+        target_ply: Option<usize>,
+        window_start_frame: u64,
+        steps: &[SliceStep],
+    ) {
+        if let Some(track) = self.track_mut(deck_index) {
+            track.set_slices(target_ply, window_start_frame, steps);
+        }
+    }
+
+    /// Clear any active chop/slice grid on a Playback deck. Non-RT.
+    ///
+    /// # Panics
+    /// Panics if `deck_index >= DECK_COUNT`.
+    pub fn clear_track_slices(&mut self, deck_index: usize) {
+        if let Some(track) = self.track_mut(deck_index) {
+            track.clear_slices();
+        }
+    }
+
     /// Drop the deck's queued clip. A no-op off Playback.
     ///
     /// # Panics
@@ -572,7 +712,7 @@ impl Engine {
     pub fn drop_retired(&mut self) {
         for source in self.decks.iter_mut() {
             if let Some(DeckSource::Playback(track)) = source {
-                drop(track.take_retired());
+                while track.take_retired().is_some() {}
             }
         }
     }
@@ -790,6 +930,49 @@ impl Engine {
         {
             ring.set_playing(playing);
         }
+        if !playing && deck_index < DECK_COUNT {
+            self.a2a_taps[deck_index] = None;
+        }
+    }
+
+    /// Flush any queued samples in `deck_index`'s live ring (active or parked),
+    /// re-arming its prebuffer. Used across model switches so stale audio from
+    /// the outgoing worker does not play out after the switch. Non-RT.
+    pub fn flush_deck_ring(&mut self, deck_index: usize) {
+        assert!(deck_index < DECK_COUNT, "deck index {deck_index} out of range");
+        if let Some(DeckSource::Realtime(ring)) = self.decks[deck_index].as_mut() {
+            ring.flush();
+        } else if let Some(ring) = self.parked_rings[deck_index].as_mut() {
+            ring.flush();
+        }
+    }
+
+    /// Engage live MRT3 cross-deck A2A accompaniment on `deck_index`: tap the
+    /// opposite deck's pre-EQ/FX channel-head audio into `tap`, flush any stale
+    /// free-run cushion on `deck_index`, and count down [`A2A_ANTICIPATION_FRAMES`]
+    /// (320 ms) before popping the first generated accompaniment frame so output
+    /// lands sample-aligned with the tapped source deck. Non-RT.
+    pub fn start_a2a_follow(&mut self, deck_index: usize, tap: rtrb::Producer<f32>) {
+        assert!(deck_index < DECK_COUNT, "deck index {deck_index} out of range");
+        if let Some(DeckSource::Realtime(ring)) = self.decks[deck_index].as_mut() {
+            ring.start_a2a_countdown(A2A_ANTICIPATION_FRAMES);
+        } else if let Some(ring) = self.parked_rings[deck_index].as_mut() {
+            ring.start_a2a_countdown(A2A_ANTICIPATION_FRAMES);
+        }
+        self.a2a_taps[deck_index] = Some(tap);
+    }
+
+    /// Disengage live cross-deck A2A accompaniment on `deck_index`, closing its
+    /// tap producer and returning prebuffer accounting to normal free-running
+    /// thresholds without interrupting any remaining buffered audio. Non-RT.
+    pub fn stop_a2a_follow(&mut self, deck_index: usize) {
+        assert!(deck_index < DECK_COUNT, "deck index {deck_index} out of range");
+        self.a2a_taps[deck_index] = None;
+        if let Some(DeckSource::Realtime(ring)) = self.decks[deck_index].as_mut() {
+            ring.stop_a2a();
+        } else if let Some(ring) = self.parked_rings[deck_index].as_mut() {
+            ring.stop_a2a();
+        }
     }
 
     /// The active Playback source for a deck, or `None` if the deck is Realtime /
@@ -892,6 +1075,19 @@ impl Engine {
                     None => (0.0, 0.0),
                 };
                 *pair = self.loops[d].mix_frame(live);
+            }
+
+            // Cross-deck A2A tap (MRT3): push the opposite deck's pre-EQ/FX
+            // channel-head frame into any active tap ring. Wait-free SPSC push;
+            // drops whole stereo frames if the non-RT forwarder falls >1 s behind.
+            for d in 0..DECK_COUNT {
+                if let Some(tap) = self.a2a_taps[d].as_mut() {
+                    let (sl, sr) = pairs[1 - d];
+                    if tap.slots() >= CHANNELS as usize {
+                        let _ = tap.push(sl);
+                        let _ = tap.push(sr);
+                    }
+                }
             }
 
             let out = self.graph.mix_frame(pairs, &mut deck_levels);
@@ -2726,5 +2922,65 @@ mod tests {
                 assert!(s.is_finite(), "no NaN/Inf with loop + one-shot + live deck");
             }
         }
+    }
+
+    /// MRT3 cross-deck A2A tap: taps the opposite deck's pre-EQ/FX channel-head
+    /// audio even when the source deck's fader is down, flushes stale free-run
+    /// audio on the follower deck, and delays the follower's first accompaniment
+    /// sample by exactly `A2A_ANTICIPATION_FRAMES` (15 360 frames = 320 ms).
+    #[test]
+    fn a2a_follow_taps_opposite_deck_and_aligns_at_320ms_anticipation() {
+        let mut engine = Engine::new();
+        let _deck_a = engine.create_deck(0);
+        let mut deck_b = engine.create_deck(1);
+
+        // Load a known DC=0.25 track on Deck A and mute Deck A's fader (fader=0,
+        // crossfader=1.0 → full Deck B on master) so the master mix hears ONLY
+        // Deck B while Deck A's pre-EQ/pre-fader channel-head still feeds the tap.
+        let track_frames = A2A_ANTICIPATION_FRAMES + 4 * A2A_STEP_FRAMES;
+        engine.load_track(0, vec![0.25f32; track_frames * CHANNELS as usize]);
+        engine.play_track(0);
+        engine.set_volume(0, 0.0);
+        engine.set_crossfade(1.0);
+
+        // Seed stale free-run PCM into Deck B BEFORE engaging A2A follow;
+        // `start_a2a_follow` must flush it so stale audio never delays sync.
+        deck_b.post_pcm(&vec![0.9f32; 2_000 * CHANNELS as usize]);
+
+        let (tap_tx, mut tap_rx) =
+            rtrb::RingBuffer::<f32>::new(A2A_TAP_RING_FRAMES * CHANNELS as usize);
+        engine.start_a2a_follow(1, tap_tx);
+
+        // Post the first A2A generated frame (DC=0.4) as if the sidecar answered
+        // during the 320 ms anticipation window.
+        deck_b.post_pcm(&vec![0.4f32; A2A_STEP_FRAMES * CHANNELS as usize]);
+
+        // Render the exact 320 ms anticipation window (15 360 frames): Deck B
+        // must output silence throughout, while the tap ring receives every
+        // rendered pre-fader stereo sample of Deck A (0.25).
+        let mut window = vec![1.0f32; A2A_ANTICIPATION_FRAMES * CHANNELS as usize];
+        engine.render(&mut window, A2A_ANTICIPATION_FRAMES);
+        assert!(
+            window.iter().all(|&s| s == 0.0),
+            "follower stays silent for the exact 15 360-frame anticipation countdown"
+        );
+        assert_eq!(
+            tap_rx.slots(),
+            A2A_ANTICIPATION_FRAMES * CHANNELS as usize,
+            "tap ring captured every stereo sample of the opposite deck"
+        );
+        assert_eq!(tap_rx.pop().unwrap(), 0.25);
+        assert_eq!(tap_rx.pop().unwrap(), 0.25);
+
+        // On frame 15 360 (sample 0 of the next block, aligned with Deck A's
+        // 8th 40 ms step), Deck B's first A2A accompaniment sample pops!
+        let mut aligned = vec![0.0f32; A2A_STEP_FRAMES * CHANNELS as usize];
+        engine.render(&mut aligned, A2A_STEP_FRAMES);
+        assert!(
+            (aligned[0] - 0.4).abs() < 1e-5 && (aligned[1] - 0.4).abs() < 1e-5,
+            "first A2A accompaniment sample lands on exact frame 15 360, got ({}, {})",
+            aligned[0],
+            aligned[1]
+        );
     }
 }

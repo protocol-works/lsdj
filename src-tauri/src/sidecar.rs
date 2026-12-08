@@ -35,7 +35,7 @@
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -104,6 +104,10 @@ pub const FRAME_CONTROL: u8 = 3;
 /// Engine → sidecar: a style-sample embed (M15). Binary, not JSON, because it
 /// carries raw PCM: `[u32 LE id length][id utf-8][interleaved f32 LE PCM]`.
 pub const FRAME_EMBED: u8 = 4;
+/// Engine → sidecar: live A2A accompaniment input audio (`[u32 LE epoch][interleaved f32 LE PCM]`).
+pub const FRAME_AUDIO_IN: u8 = 5;
+/// Sidecar → engine: epoch-tagged A2A accompaniment output (`[u32 LE epoch][interleaved f32 LE PCM]`).
+pub const FRAME_A2A_PCM: u8 = 6;
 
 /// Cap on a single frame's payload — a guard against a desynced/hostile stream
 /// allocating unbounded memory. A 1 s PCM chunk is 384 000 bytes; 16 MiB is far
@@ -166,23 +170,55 @@ fn pcm_from_le_bytes(bytes: &[u8]) -> Vec<f32> {
 /// (the engine's ring is permanent across a sidecar exit; the handle outlives any
 /// one connection). `on_status` and `on_pcm` are borrowed so the supervisor can
 /// still report the exit afterwards / reconstruct the tap on a restart.
+#[cfg(test)]
 pub fn run_reader(
+    stream: impl Read,
+    deck_handle: DeckHandle,
+    on_status: &mut impl FnMut(String),
+    on_pcm: &mut impl FnMut(&[u8]),
+) -> DeckHandle {
+    run_reader_with_epoch(stream, deck_handle, &AtomicU32::new(0), on_status, on_pcm)
+}
+
+/// Epoch-aware sidecar read loop:
+/// - When `a2a_epoch == 0` (standalone generation), routes [`FRAME_PCM`] to the
+///   deck ring + `on_pcm` and drops any stale [`FRAME_A2A_PCM`].
+/// - When `a2a_epoch > 0` (live cross-deck A2A accompaniment), drops any stale
+///   in-flight [`FRAME_PCM`] so standalone chunks never corrupt the 320 ms
+///   anticipation countdown, and accepts [`FRAME_A2A_PCM`] only when its 4-byte
+///   LE epoch prefix matches `a2a_epoch`.
+pub fn run_reader_with_epoch(
     mut stream: impl Read,
     mut deck_handle: DeckHandle,
+    a2a_epoch: &AtomicU32,
     on_status: &mut impl FnMut(String),
     on_pcm: &mut impl FnMut(&[u8]),
 ) -> DeckHandle {
     loop {
         match read_frame(&mut stream) {
             Ok(Some((FRAME_PCM, payload))) => {
-                let samples = pcm_from_le_bytes(&payload);
-                // post_pcm (the RT ring producer) FIRST and bit-unchanged — it is
-                // non-blocking (an overrun drops the surplus; the worker paces ~3 s
-                // ahead, so this is rare). Then tee the SAME raw bytes to the
-                // analysis subscriber, strictly AFTER and on this non-RT reader
-                // thread, so the ring handoff and the RT path are untouched.
-                deck_handle.post_pcm(&samples);
-                on_pcm(&payload);
+                if a2a_epoch.load(Ordering::Acquire) == 0 {
+                    let samples = pcm_from_le_bytes(&payload);
+                    // post_pcm (the RT ring producer) FIRST and bit-unchanged — it is
+                    // non-blocking (an overrun drops the surplus; the worker paces ~3 s
+                    // ahead, so this is rare). Then tee the SAME raw bytes to the
+                    // analysis subscriber, strictly AFTER and on this non-RT reader
+                    // thread, so the ring handoff and the RT path are untouched.
+                    deck_handle.post_pcm(&samples);
+                    on_pcm(&payload);
+                }
+            }
+            Ok(Some((FRAME_A2A_PCM, payload))) => {
+                let want = a2a_epoch.load(Ordering::Acquire);
+                if want > 0 && payload.len() > 4 {
+                    let got = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                    if got == want {
+                        let pcm = &payload[4..];
+                        let samples = pcm_from_le_bytes(pcm);
+                        deck_handle.post_pcm(&samples);
+                        on_pcm(pcm);
+                    }
+                }
             }
             Ok(Some((FRAME_STATUS, payload))) => {
                 if let Ok(text) = String::from_utf8(payload) {
@@ -233,6 +269,10 @@ pub struct Sidecar {
     control: Arc<Mutex<Option<TcpStream>>>,
     child: Arc<Mutex<Option<Child>>>,
     stop: Arc<AtomicBool>,
+    /// Active live-A2A follow epoch (`0` = standalone). Shared with the reader
+    /// thread so stale standalone or prior-epoch A2A frames are dropped before
+    /// reaching the engine ring.
+    a2a_epoch: Arc<AtomicU32>,
     /// The accept+read thread; its result carries the reclaimable [`ReaderExit`].
     reader: Option<JoinHandle<ReaderExit>>,
 }
@@ -284,6 +324,7 @@ fn start_reader(
     deck_id: &str,
     child: Child,
     handle: DeckHandle,
+    a2a_epoch: Arc<AtomicU32>,
     mut on_status: Box<dyn FnMut(String) + Send>,
     mut on_pcm: impl FnMut(&[u8]) + Send + 'static,
 ) -> ReaderParts {
@@ -317,7 +358,8 @@ fn start_reader(
                     return ReaderExit { handle, on_status };
                 }
             }
-            let handle = run_reader(stream, handle, &mut on_status, &mut on_pcm);
+            let handle =
+                run_reader_with_epoch(stream, handle, &a2a_epoch, &mut on_status, &mut on_pcm);
             // Reader returned → the sidecar exited / disconnected. Report it unless
             // we asked it to stop (a clean shutdown / model switch).
             *control_for_reader.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -355,11 +397,13 @@ impl Sidecar {
         feed: AnalysisFeed,
     ) -> io::Result<Sidecar> {
         let (listener, child) = bind_and_launch(deck_id, model)?;
+        let a2a_epoch = Arc::new(AtomicU32::new(0));
         let parts = start_reader(
             listener,
             deck_id,
             child,
             deck_handle,
+            a2a_epoch.clone(),
             Box::new(on_status),
             pcm_tee(taps.clone(), feed.clone(), deck_idx),
         );
@@ -371,6 +415,7 @@ impl Sidecar {
             control: parts.control,
             child: parts.child,
             stop: parts.stop,
+            a2a_epoch,
             reader: Some(parts.reader),
         })
     }
@@ -419,6 +464,7 @@ impl Sidecar {
             .map_err(|_| io::Error::other("sidecar reader thread panicked"))?;
 
         let mut on_status = exit.on_status;
+        self.a2a_epoch.store(0, Ordering::Release);
         on_status(format!(
             "{{\"event\":\"model_loading\",\"deck\":\"{}\",\"model\":\"{new_model}\"}}",
             self.deck_id
@@ -429,6 +475,7 @@ impl Sidecar {
             &self.deck_id,
             child,
             exit.handle,
+            self.a2a_epoch.clone(),
             on_status,
             pcm_tee(self.taps.clone(), self.feed.clone(), self.deck_idx),
         );
@@ -468,6 +515,29 @@ impl Sidecar {
             }
         }
     }
+
+    pub fn set_a2a_epoch(&self, epoch: u32) {
+        self.a2a_epoch.store(epoch, Ordering::Release);
+    }
+
+    /// Send one 40 ms frame of opposite-deck PCM to an MRT3 sidecar (`FRAME_AUDIO_IN`:
+    /// `[u32 LE epoch][PCM]`). Returns `true` when written, `false` when the
+    /// sidecar is not yet connected or the socket closed.
+    pub fn send_audio_in(&self, epoch: u32, pcm: &[u8]) -> bool {
+        let mut payload = Vec::with_capacity(4 + pcm.len());
+        payload.extend_from_slice(&epoch.to_le_bytes());
+        payload.extend_from_slice(pcm);
+        let mut guard = self.control.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(stream) = guard.as_mut() else {
+            return false;
+        };
+        if let Err(e) = write_frame(stream, FRAME_AUDIO_IN, &payload) {
+            eprintln!("lsdj-sidecar-{}: audio-in write failed: {e}", self.deck_id);
+            *guard = None;
+            return false;
+        }
+        true
+    }
 }
 
 /// All per-deck sidecars, held in Tauri managed state. The deck-control commands
@@ -504,6 +574,27 @@ impl Sidecars {
                 sidecar.send_embed(id, pcm);
             }
         }
+    }
+
+    /// Set the active live-A2A follow epoch for `deck`'s reader thread (`0` =
+    /// standalone).
+    pub fn set_a2a_epoch(&self, deck: usize, epoch: u32) {
+        if let Some(slot) = self.decks.get(deck) {
+            if let Some(sidecar) = slot.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                sidecar.set_a2a_epoch(epoch);
+            }
+        }
+    }
+
+    /// Send one 40 ms live-A2A audio frame to `deck`'s sidecar (`FRAME_AUDIO_IN`).
+    pub fn send_audio_in(&self, deck: usize, epoch: u32, pcm: &[u8]) -> bool {
+        let Some(slot) = self.decks.get(deck) else {
+            return false;
+        };
+        let guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .is_some_and(|sidecar| sidecar.send_audio_in(epoch, pcm))
     }
 
     /// Restart a deck's sidecar with `model` (an in-process model switch). Errors
@@ -640,6 +731,15 @@ pub fn status_event(status_json: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The status line's `"model"` field (`"model_loading"` / `"ready"`), if present.
+pub fn status_model(status_json: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(status_json)
+        .ok()?
+        .get("model")?
+        .as_str()
+        .map(str::to_owned)
+}
+
 /// Build the command that launches the Python sidecar for a deck, pointed at the
 /// loopback `port` — the base command plus the deck-mode flags.
 pub fn sidecar_command(deck_id: &str, model: &str, port: u16) -> io::Result<Command> {
@@ -744,6 +844,56 @@ mod tests {
             "the deck ring should hold exactly the posted PCM"
         );
         assert_eq!(statuses, vec!["{\"event\":\"chunk\"}".to_string()]);
+    }
+
+    #[test]
+    fn reader_filters_a2a_pcm_by_epoch_and_blocks_stale_standalone_pcm() {
+        let mut engine = Engine::new();
+        let handle = engine.create_deck(0);
+        let free_before = handle.free_samples();
+
+        let sample_bytes = 0.25f32.to_le_bytes();
+        let mut pcm = Vec::new();
+        pcm.extend_from_slice(&sample_bytes);
+        pcm.extend_from_slice(&sample_bytes);
+
+        let mut stale_a2a = Vec::new();
+        stale_a2a.extend_from_slice(&6u32.to_le_bytes());
+        stale_a2a.extend_from_slice(&pcm);
+
+        let mut live_a2a = Vec::new();
+        live_a2a.extend_from_slice(&7u32.to_le_bytes());
+        live_a2a.extend_from_slice(&pcm);
+
+        let mut wire = Vec::new();
+        // Stale standalone chunk in flight after switching to epoch 7 → dropped.
+        write_frame(&mut wire, FRAME_PCM, &pcm).unwrap();
+        // Prior epoch 6 → dropped.
+        write_frame(&mut wire, FRAME_A2A_PCM, &stale_a2a).unwrap();
+        // Active epoch 7 → routed cleanly without its 4-byte epoch header.
+        write_frame(&mut wire, FRAME_A2A_PCM, &live_a2a).unwrap();
+
+        let epoch = AtomicU32::new(7);
+        let mut teed = Vec::<Vec<u8>>::new();
+        let handle = {
+            let mut sink = |_: String| {};
+            let mut tee = |b: &[u8]| teed.push(b.to_vec());
+            run_reader_with_epoch(std::io::Cursor::new(wire), handle, &epoch, &mut sink, &mut tee)
+        };
+        assert_eq!(teed, vec![pcm]);
+        assert_eq!(free_before - handle.free_samples(), 2);
+    }
+
+    #[test]
+    fn status_model_extracts_ready_and_loading_model_names() {
+        assert_eq!(
+            status_model(r#"{"event":"ready","deck":"a","model":"mrt3_base"}"#),
+            Some("mrt3_base".to_string())
+        );
+        assert_eq!(
+            status_model(r#"{"event":"worker_died","deck":"a"}"#),
+            None
+        );
     }
 
     /// A status frame arriving over a real loopback socket reaches the sink — the

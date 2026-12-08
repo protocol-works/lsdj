@@ -61,6 +61,30 @@ pub fn decode_to_48k(bytes: Vec<u8>, extension: Option<&str>) -> Result<DecodedT
     decode_at(bytes, extension, TARGET_RATE)
 }
 
+/// Like [`decode_to_48k`], with an optional cross-timeline tempo varispeed ratio
+/// (`rate_ratio = target_bpm / source_bpm`). `1.0` (or non-finite / non-positive)
+/// runs [`decode_to_48k`] untouched; any other ratio in `[0.25, 4.0]` resamples via
+/// `rubato` FFT so the decoded 48 kHz buffer locks onto the target bar grid.
+pub fn decode_to_48k_scaled(
+    bytes: Vec<u8>,
+    extension: Option<&str>,
+    rate_ratio: f64,
+) -> Result<DecodedTrack, String> {
+    if !rate_ratio.is_finite() || rate_ratio <= 0.0 || (rate_ratio - 1.0).abs() < 1e-4 {
+        return decode_to_48k(bytes, extension);
+    }
+    let clamped = rate_ratio.clamp(0.25, 4.0);
+    let (track, rate, _) = decode_native(bytes, extension)?;
+    // Quantise the effective source rate to 50 Hz steps (~0.1 % = ~0.12 BPM
+    // precision) so `gcd(scaled_rate, 48_000) >= 50` and `rubato::Fft` builds a
+    // compact rational FFT plan in sub-millisecond time.
+    let scaled_source_rate = (((rate as f64 * clamped) / 50.0).round() as u32).max(50) * 50;
+    if scaled_source_rate == TARGET_RATE {
+        return Ok(track);
+    }
+    resample(&track.left, &track.right, scaled_source_rate, TARGET_RATE)
+}
+
 /// The rate Stable Audio 3 takes init audio at (the generation server's WAV gate).
 const SA3_RATE: u32 = 44_100;
 
@@ -345,7 +369,7 @@ fn decode_native(
 /// ADR-0029 crate). Fixed-input blocks; the tail is zero-padded through, and the
 /// output is trimmed by the resampler's delay to the expected length so the
 /// track neither shifts nor grows.
-fn resample(
+pub(crate) fn resample(
     left: &[f32],
     right: &[f32],
     source_rate: u32,

@@ -43,6 +43,109 @@ pub fn plan_stitch(parts: &[(usize, f64, f64)]) -> Result<Vec<Range<usize>>, Str
     Ok(ranges)
 }
 
+/// Sum one or more decoded plies (each paired with its linear `gain`) into a
+/// single [`DecodedTrack`] for bouncing or submix rendering. Shorter plies are
+/// zero-padded to the longest ply's length. Refuses an empty ply list.
+pub fn mix_plies(plies: &[(DecodedTrack, f32)]) -> Result<DecodedTrack, String> {
+    let frames = plies.iter().map(|(t, _)| t.frames()).max().unwrap_or(0);
+    if frames == 0 {
+        return Err("each part of a bounce needs at least one audible ply".to_string());
+    }
+    let mut left = vec![0.0f32; frames];
+    let mut right = vec![0.0f32; frames];
+    for (track, gain) in plies {
+        let g = if gain.is_finite() {
+            gain.clamp(0.0, lsdj_engine::MAX_PLY_GAIN)
+        } else {
+            1.0
+        };
+        if g == 0.0 {
+            continue;
+        }
+        for (i, (&l, &r)) in track.left.iter().zip(&track.right).enumerate() {
+            left[i] += l * g;
+            right[i] += r * g;
+        }
+    }
+    Ok(DecodedTrack { left, right })
+}
+
+/// Apply a non-destructive chop/slice step sequence `(source_start_frame, len_frames)`
+/// over `[window_start_frame .. window_start_frame + sum(len_frames))` of `track`,
+/// matching `BufferSource`'s 96-frame (~2 ms) micro-fade on discontinuous jumps so
+/// a bounced take sounds identical to live playback.
+pub fn apply_slices(
+    track: &DecodedTrack,
+    window_start_frame: usize,
+    steps: &[(Option<usize>, usize)],
+) -> DecodedTrack {
+    let valid_steps: Vec<(Option<usize>, usize)> =
+        steps.iter().copied().filter(|&(_, len)| len > 0).collect();
+    let total_len: usize = valid_steps.iter().map(|&(_, len)| len).sum();
+    if valid_steps.is_empty() || total_len == 0 || window_start_frame >= track.frames() {
+        return DecodedTrack {
+            left: track.left.clone(),
+            right: track.right.clone(),
+        };
+    }
+    let mut left = track.left.clone();
+    let mut right = track.right.clone();
+    let fade_cap = lsdj_engine::SLICE_FADE_FRAMES as usize;
+    let mut cursor = window_start_frame;
+    for (idx, &(src_opt, len)) in valid_steps.iter().enumerate() {
+        if cursor >= track.frames() {
+            break;
+        }
+        let write_len = len.min(track.frames() - cursor);
+        match src_opt {
+            None => {
+                left[cursor..cursor + write_len].fill(0.0);
+                right[cursor..cursor + write_len].fill(0.0);
+            }
+            Some(src_start) => {
+                let expected_prev_end = if idx == 0 {
+                    Some(window_start_frame)
+                } else {
+                    let (prev_src, prev_len) = valid_steps[idx - 1];
+                    prev_src.map(|s| s.saturating_add(prev_len))
+                };
+                let contiguous_in = expected_prev_end == Some(src_start);
+                let this_end = src_start.saturating_add(len);
+                let expected_next_start = if idx + 1 < valid_steps.len() {
+                    valid_steps[idx + 1].0
+                } else {
+                    Some(window_start_frame.saturating_add(total_len))
+                };
+                let contiguous_out = expected_next_start == Some(this_end);
+                let fade = fade_cap.min(len / 2);
+
+                for k in 0..write_len {
+                    let src_idx = src_start.saturating_add(k);
+                    let (sl, sr) = if src_idx < track.frames() {
+                        (track.left[src_idx], track.right[src_idx])
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let mut gain = 1.0f32;
+                    if fade > 0 {
+                        if !contiguous_in && k < fade {
+                            gain = gain.min(k as f32 / fade as f32);
+                        }
+                        let rem = len - k;
+                        if !contiguous_out && rem < fade {
+                            gain = gain.min(rem as f32 / fade as f32);
+                        }
+                    }
+                    left[cursor + k] = sl * gain;
+                    right[cursor + k] = sr * gain;
+                }
+            }
+        }
+        cursor = cursor.saturating_add(len);
+    }
+    DecodedTrack { left, right }
+}
+
 /// The slices end to end as interleaved stereo, exactly as long as the ranges sum
 /// to. At each join the incoming part's own pre-roll (the frames just before its
 /// start: for a child, its re-decoded copy of the parent's tail) fades in over the
@@ -169,5 +272,19 @@ mod tests {
             (2, 48_000, 16)
         );
         assert_eq!(reader.len(), 960);
+    }
+
+    #[test]
+    fn mix_plies_sums_scaled_stems_and_apply_slices_gates_and_stutters() {
+        let drums = flat(1_000, 0.4);
+        let bass = flat(800, 0.5);
+        let mixed = mix_plies(&[(drums, 1.0), (bass, 0.5)]).expect("mixed");
+        assert_eq!(mixed.frames(), 1_000);
+        assert!((mixed.left[100] - 0.65).abs() < 1e-6);
+        assert!((mixed.left[900] - 0.4).abs() < 1e-6);
+
+        let chopped = apply_slices(&mixed, 0, &[(None, 200), (Some(0), 300)]);
+        assert_eq!(chopped.left[50], 0.0);
+        assert!((chopped.left[350] - 0.65).abs() < 1e-6);
     }
 }

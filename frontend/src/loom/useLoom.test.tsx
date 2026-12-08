@@ -22,12 +22,14 @@ vi.mock('../audio/nativeEngine', async (importOriginal) => ({
   invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
   subscribeLibraryChanged: () => () => {},
 }))
-vi.mock('./loomLibrary', () => ({
+vi.mock('./loomLibrary', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./loomLibrary')>()),
   listLooms: vi.fn(),
   readLoom: vi.fn(),
   saveLoom: vi.fn(),
   deleteLoom: vi.fn(),
   auditionSongClip: vi.fn(async () => {}),
+  auditionPlyStack: vi.fn(async () => {}),
 }))
 
 const BAR = barSeconds(124)
@@ -597,5 +599,24 @@ describe('LoomBooth', () => {
     expect(deck).toHaveTextContent('dub techno, rolling bassline')
     expect(deck).toHaveTextContent('4 → HOLD')
     expect(deck).toHaveTextContent('bar 13 / 16')
+  })
+
+  it('juggles Chop Grid slices from FLX4 Hot-Cue pads when a sliced node is on air', async () => {
+    const bus = createControlBus()
+    const booth = mountBooth(bus)
+    await flush()
+    const n2 = screen.getByRole('group', { name: 'dub techno, rolling bassline' })
+    fireEvent.click(within(n2).getByRole('button', { name: 'Chop' }))
+    fireEvent.drop(screen.getByRole('group', { name: 'Deck a' }), {
+      dataTransfer: { getData: () => 'loom:n2' },
+    })
+    await flush()
+    const n2Model = seedLoom().nodes.find((n) => n.id === 'n2')!
+    booth.pollA({ loadId: 1, position: nodeStartSeconds(n2Model) })
+
+    act(() => bus.publish({ kind: 'hot_cue_pad', deck: 'a', index: 3 }))
+    expect(booth.deckA.seekTrack).toHaveBeenLastCalledWith(
+      nodeStartSeconds(n2Model) + 3 * BAR,
+    )
   })
 })

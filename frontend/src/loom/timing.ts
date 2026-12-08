@@ -86,3 +86,16 @@ export function fmtClock(seconds: number): string {
   const s = Math.max(0, Math.round(seconds))
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
 }
+
+/** Fold `sourceBpm` by powers of two into `[targetBpm / √2, targetBpm × √2]`
+ * so half/double-time stems (e.g. 86 BPM onto 172 BPM) lock onto the target bar
+ * grid without an octave pitch jump, then return `targetBpm / foldedSourceBpm`. */
+export function crossTimelineRateRatio(sourceBpm: number, targetBpm: number): number {
+  if (!Number.isFinite(sourceBpm) || !Number.isFinite(targetBpm) || sourceBpm <= 0 || targetBpm <= 0) {
+    return 1
+  }
+  let folded = sourceBpm
+  while (folded < targetBpm * Math.SQRT1_2 && folded * 2 <= 400) folded *= 2
+  while (folded > targetBpm * Math.SQRT2 && folded / 2 >= 30) folded /= 2
+  return Math.min(4, Math.max(0.25, targetBpm / folded))
+}

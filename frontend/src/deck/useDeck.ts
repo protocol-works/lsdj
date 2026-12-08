@@ -961,9 +961,12 @@ export function useDeck(
       // "Rolling" means ON AIR — a primed deck is audible only in the
       // phones, so its track loads parked rather than blasting the
       // master (the deck-prep semantics, ADR-0013).
+      const preserveInPlace =
+        source.kind === 'stack' && Boolean(source.preserveTransport) && modeRef.current === 'playback'
+      const priorStatus = modeRef.current === 'playback' ? channel.getTrackStatus() : null
       const wasPlaying =
         modeRef.current === 'playback'
-          ? (channel.getTrackStatus()?.playing ?? false)
+          ? (priorStatus?.playing ?? false)
           : state.playing && !primedRef.current
       // The shell reads, decodes, and runs the offline passes (ADR-0030):
       // the same honesty bar as the stream, the refined grid BPM and the
@@ -971,12 +974,7 @@ export function useDeck(
       // and summaries come back.
       const loaded = await channel.loadTrack(source, TRACK_OVERVIEW_BUCKETS)
       if (!loaded) return false
-      // Park whatever was running — the live stream's worker idles
-      // warm, a previous track pauses — exactly like STOP (ADR-0013).
-      stop()
       const { bpm: trackTempo, grid } = loaded
-      // One debug line per load: "why no ticks?" answers itself in the
-      // console (the shell logs the beatgrid's refusal numbers to stderr).
       console.debug('[beatgrid] verdict', deckId, grid, 'bpm', trackTempo)
       trackBandsRef.current = bandSourceFromArrays(
         loaded.bands.low,
@@ -984,6 +982,25 @@ export function useDeck(
         loaded.bands.high,
       )
       trackMetaRef.current = { bpm: trackTempo, grid }
+      if (preserveInPlace) {
+        // Hot-swapping a ply stack in-place (e.g. stem separation or ply take switch)
+        // keeps the engine's rolling playhead, rate, loop, and queue untouched.
+        setTrack((current) =>
+          current
+            ? {
+                ...current,
+                title,
+                duration: loaded.duration,
+                bpm: trackTempo,
+                grid,
+              }
+            : current,
+        )
+        return true
+      }
+      // Park whatever was running — the live stream's worker idles
+      // warm, a previous track pauses — exactly like STOP (ADR-0013).
+      stop()
       trackRateRef.current = 1
       // A load replaces the engine source: its queue and swap count go too.
       queuedRef.current = null

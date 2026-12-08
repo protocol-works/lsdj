@@ -274,6 +274,65 @@ describe('render queue', () => {
     vi.advanceTimersByTime(3000)
     expect(onProgress).toHaveBeenCalledTimes(ticks)
   })
+
+  it('renders an MRT3 child weave with morphing text+audio prompts and multi-ply parent submix', async () => {
+    const submixClip = vi.fn(async () => wav(8, { rate: 48_000, bytes: 2 }))
+    const generateA2a = vi.fn(async () => wav(24, { rate: 48_000, bytes: 4 }))
+    const deps = fakeDeps({ submixClip, generateA2a })
+    const multiParent = {
+      ...parent,
+      plies: [
+        {
+          id: 'p-d',
+          kind: 'ply' as const,
+          file: 'drums.wav',
+          label: 'drums',
+          role: 'drums' as const,
+          bus: 'drums' as const,
+          gain: 1,
+          muted: false,
+        },
+      ],
+    }
+    const mrt3Child = {
+      ...child,
+      engine: 'mrt3' as const,
+      morphPrompts: true,
+      prompts: [
+        { id: 'c1', kind: 'text' as const, text: 'acid 303', weight: 1.0, endWeight: 0.2 },
+        {
+          id: 'c2',
+          kind: 'audio' as const,
+          text: 'dub stem',
+          audioSource: { kind: 'ply' as const, name: 'dub.wav', startSeconds: 0, endSeconds: 8 },
+          weight: 0.2,
+          endWeight: 1.0,
+        },
+      ],
+    }
+    createRenderQueue(deps).enqueue({ nodeId: 'c', node: mrt3Child, parent: multiParent })
+    await vi.waitFor(() => expect(deps.onDone).toHaveBeenCalledWith('c', expect.any(String), 24))
+    expect(generateA2a).toHaveBeenCalledWith(
+      {
+        seconds: 16,
+        includePrefix: true,
+        prompts: [
+          { kind: 'text', text: 'acid 303, 120 BPM', weight: 1.0, endWeight: 0.2 },
+          {
+            kind: 'audio',
+            text: 'dub stem',
+            audioPart: 'prompt_audio_1',
+            weight: 0.2,
+            endWeight: 1.0,
+          },
+        ],
+      },
+      expect.objectContaining({
+        prefixAudio: expect.any(ArrayBuffer),
+        promptAudio: { prompt_audio_1: expect.any(ArrayBuffer) },
+      }),
+    )
+  })
 })
 
 describe('wavDurationSeconds', () => {

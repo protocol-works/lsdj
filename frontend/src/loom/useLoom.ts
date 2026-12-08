@@ -8,38 +8,90 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { useAudioEngine } from '../audio/engineContext'
-import { invoke, subscribeLibraryChanged } from '../audio/nativeEngine'
-import type { DeckId, TrackSource } from '../audio/types'
-import type { DeckControls } from '../deck/useDeck'
-import type { SongEntry } from '../generation/library'
-import { mintSa3Seed, SA3_SEED_MAX } from '../generation/songGeneration'
+import {
+  invoke,
+  setDeckPlyMix,
+  setDeckSlices,
+  subscribeLibraryChanged,
+} from '../audio/nativeEngine'
+import type { DeckId, PlyLoadSpec, TrackSource } from '../audio/types'
+import { GENERATE_PROMPT_MAX_LENGTH, type DeckControls } from '../deck/useDeck'
+import {
+  postLoomA2a,
+  postSa3Generate,
+  postSa3GenerateWithSource,
+} from '../generation/client'
+import { saveGeneratedSong, type SongEntry } from '../generation/library'
+import {
+  APG_DEFAULT,
+  buildSongGeneration,
+  CFG_DEFAULT,
+  mintSa3Seed,
+  SA3_SEED_MAX,
+  type Sa3SteeringDraft,
+  type TrackGenerationRequest,
+} from '../generation/songGeneration'
 import type { LoopBars } from './LoomMixer'
 import type { WeaveForm } from './LoomView'
 import {
+  auditionPlyStack,
   auditionSongClip,
   deleteLoom as deleteLoomFile,
   listLooms,
+  loomSubmixClip,
   readLoom,
   saveLoom,
+  saveLoomPly,
+  separateClipToStems,
   type LoomSummary,
+  type StemModelPresetId,
 } from './loomLibrary'
 import {
+  busForRole,
+  effectivePlies,
+  effectiveTimelines,
   emptyLoom,
+  hasMultiPlyOrSlices,
   initialLoomState,
   isOnAir,
   kids,
   loomReducer,
   nodeById,
+  nodeHasAudio,
+  nodeTrackSource,
   parseLoom,
   persistable,
+  resolvedPlies,
+  toPlyLoadSpecs,
+  toSliceScheduleDto,
   type Loom,
   type LoomAction,
   type LoomNode,
+  type LoomPly,
+  type NodeSliceSchedule,
+  type PlyRole,
 } from './loomState'
 import { renderAheadCandidate } from './renderAhead'
+import { buildWirePromptsForA2a, wavDurationSeconds } from './renderQueue'
 import { cutPlan, planDeck, type Region } from './schedule'
-import { barAt, barStartSeconds, DEFAULT_BARS, DEFAULT_BPM, nodeStartSeconds } from './timing'
+import {
+  barAt,
+  barSeconds,
+  barStartSeconds,
+  DEFAULT_BARS,
+  DEFAULT_BPM,
+  nextBarSeconds,
+  nodeEndSeconds,
+  nodeStartSeconds,
+  TAIL_BARS,
+} from './timing'
 import { useRenderQueue } from './useRenderQueue'
+import {
+  concatPcm16Wavs,
+  encodeFloat32StereoWav,
+  sliceWavSeconds,
+  spliceWavRange,
+} from './wavOps'
 
 const AUTOSAVE_MS = 700
 const STATUS_MS = 6000
@@ -172,7 +224,9 @@ export function useLoom({ deckA, deckB, renderAhead }: UseLoomOptions) {
         return
       }
       request.done = false
-      controls.queueTrack(song(want.file), want.title, want.startSeconds, want.switchAt).then(
+      const targetNode = nodeOf(want.nodeId)
+      const source = (targetNode && nodeTrackSource(targetNode)) ?? song(want.file)
+      controls.queueTrack(source, want.title, want.startSeconds, want.switchAt).then(
         () => {
           if (seq === request.seq) request.done = true
           else if (request.done) sendQueue(deck)
@@ -184,10 +238,12 @@ export function useLoom({ deckA, deckB, renderAhead }: UseLoomOptions) {
     }
 
     /** Load a node onto the deck now, at its in-point; the poll lands it. */
-    const load = async (deck: DeckId, node: LoomNode & { file: string }) => {
+    const load = async (deck: DeckId, node: LoomNode) => {
+      const source = nodeTrackSource(node)
+      if (!source) return false
       const controls = deckOf(deck)
       landing.current[deck] = node.id
-      const loaded = await controls.loadTrack(song(node.file), node.prompt).catch(() => false)
+      const loaded = await controls.loadTrack(source, node.prompt).catch(() => false)
       if (!loaded) {
         landing.current[deck] = null
         say('loom.status.loadFailed', { deck: letter(deck), title: node.prompt })
@@ -195,6 +251,30 @@ export function useLoom({ deckA, deckB, renderAhead }: UseLoomOptions) {
       }
       controls.seekTrack(nodeStartSeconds(node))
       return true
+    }
+
+    /** Hot-swap an edited ply stack on any deck currently playing or parked on `nodeId`. */
+    const hotSwapNodeOnDecks = (nodeId: string, quantizeIfPlaying = false) => {
+      const updated = nodeOf(nodeId)
+      if (!updated || updated.status !== 'ready' || !nodeHasAudio(updated)) return
+      for (const deck of DECKS) {
+        if (stateRef.current.decks[deck].nodeId !== nodeId) continue
+        const controls = deckOf(deck)
+        if (quantizeIfPlaying && controls.track?.playing) {
+          const switchAt = Math.min(
+            nextBarSeconds(updated, controls.track.position + 0.5),
+            nodeEndSeconds(updated),
+          )
+          const src = nodeTrackSource(updated, false)
+          if (src) void controls.queueTrack(src, updated.prompt, switchAt, switchAt)
+        } else {
+          const src = nodeTrackSource(updated, true)
+          if (src) {
+            landing.current[deck] = updated.id
+            void controls.loadTrack(src, updated.prompt)
+          }
+        }
+      }
     }
 
     /** →A is next, never now — except on a deck that is stopped or has no
@@ -205,7 +285,7 @@ export function useLoom({ deckA, deckB, renderAhead }: UseLoomOptions) {
         act({ type: 'tie', deck, id: node.id })
         return true
       }
-      if (node.status === 'ready' && node.file) return load(deck, { ...node, file: node.file })
+      if (node.status === 'ready' && nodeHasAudio(node)) return load(deck, node)
       if (runtime.nodeId) act({ type: 'tie', deck, id: node.id })
       else say('loom.status.notReady', { title: node.prompt })
       return runtime.nodeId !== null
@@ -327,8 +407,18 @@ export function useLoom({ deckA, deckB, renderAhead }: UseLoomOptions) {
       }
     }
 
-    const addSong = async (file: string, title: string, parentId: string | null = null) => {
-      const existing = stateRef.current.loom.nodes.find((n) => n.parentId === parentId && n.file === file)
+    const addSong = async (
+      file: string,
+      title: string,
+      parentId: string | null = null,
+      timelineId?: string,
+    ) => {
+      const existing = stateRef.current.loom.nodes.find(
+        (n) =>
+          n.parentId === parentId &&
+          n.file === file &&
+          (parentId !== null || (n.timelineId ?? null) === (timelineId ?? null)),
+      )
       if (existing) return existing.id
       const [row, peaks] = await Promise.all([
         invoke<SongEntry[]>('list_generated_songs').then(
@@ -342,6 +432,7 @@ export function useLoom({ deckA, deckB, renderAhead }: UseLoomOptions) {
         type: 'add_song',
         id,
         parentId,
+        timelineId,
         file,
         title: row?.title ?? title,
         bpm: row?.bpm ?? DEFAULT_BPM,
@@ -393,22 +484,34 @@ export function useLoom({ deckA, deckB, renderAhead }: UseLoomOptions) {
         // A cut is its own gesture: it releases whatever loop holds the deck.
         if (stateRef.current.decks[deck].loopBars) setLoop(deck, null)
         if (userLoopOf(deck)) deckOf(deck).loopExit()
-        if (node.status !== 'ready' || !node.file) return
+        if (node.status !== 'ready' || !nodeHasAudio(node)) return
         const { startSeconds, switchAt } = cutPlan(current, track.position, node)
-        applied.current[deck].queue = { nodeId: id, file: node.file, title: node.prompt, startSeconds, switchAt, cut: true }
+        applied.current[deck].queue = {
+          nodeId: id,
+          file: node.file ?? node.plies?.[0]?.file ?? '',
+          title: node.prompt,
+          startSeconds,
+          switchAt,
+          cut: true,
+        }
         sendQueue(deck)
       },
       /** `id` null stops the cue; `fromBar` null = from the join. */
       cue: (id: string | null, fromBar: number | null) => {
         latest.current.engine.auditionStop()
         const node = nodeOf(id)
-        if (!node?.file) {
+        if (!node || !nodeHasAudio(node)) {
           act({ type: 'cue', deck: 'a', id: null, fromBar: null })
           return
         }
         act({ type: 'cue', deck: 'a', id: node.id, fromBar })
         const start = barStartSeconds(node, stateRef.current.decks.a.cue?.fromBar ?? node.in)
-        auditionSongClip(node.file, start).catch(() => say('loom.status.cueFailed', { title: node.prompt }))
+        const runCue = hasMultiPlyOrSlices(node)
+          ? auditionPlyStack(toPlyLoadSpecs(node), start)
+          : node.file
+            ? auditionSongClip(node.file, start)
+            : Promise.resolve()
+        runCue.catch(() => say('loom.status.cueFailed', { title: node.prompt }))
       },
       scrub: (deck: DeckId, seconds: number) => deckOf(deck).seekTrack(seconds),
       trim: (id: string, inBar: number, outBar: number) => {
@@ -444,13 +547,25 @@ export function useLoom({ deckA, deckB, renderAhead }: UseLoomOptions) {
         const at = Math.min(LOOP_STEPS.length - 1, Math.max(0, LOOP_STEPS.indexOf(bars) + direction))
         setLoop(deck, LOOP_STEPS[at])
       },
-      weave: (parentId: string | null, form: WeaveForm) => {
+      weave: (
+        parentId: string | null,
+        form: WeaveForm & {
+          prompts?: LoomNode['prompts']
+          morphPrompts?: boolean
+          engine?: LoomNode['engine']
+        },
+        timelineId?: string,
+      ) => {
         const ids = Array.from({ length: form.takes }, newId)
         const seeds = ids.map((_, i) => (form.seed === null ? mintSa3Seed() : (form.seed + i) % (SA3_SEED_MAX + 1)))
         act({
           type: 'weave',
           parentId,
+          timelineId,
           prompt: form.prompt,
+          prompts: form.prompts,
+          morphPrompts: form.morphPrompts,
+          engine: form.engine,
           takes: form.takes,
           bars: form.bars,
           bpm: form.bpm,
@@ -467,8 +582,8 @@ export function useLoom({ deckA, deckB, renderAhead }: UseLoomOptions) {
       /** A song dropped on the canvas (or seeded from the explorer) becomes a
        * root; dropped on a node, its next thread. Either way it is selected —
        * or found, when that node already has it. */
-      dropSong: (file: string, parentId: string | null = null) => {
-        addSong(file, file, parentId).then(
+      dropSong: (file: string, parentId: string | null = null, timelineId?: string) => {
+        addSong(file, file, parentId, timelineId).then(
           (id) => {
             const node = nodeOf(id)
             if (!node) return
@@ -487,6 +602,589 @@ export function useLoom({ deckA, deckB, renderAhead }: UseLoomOptions) {
         const id = await addSong(source.name, title)
         const node = nodeOf(id)
         return node ? tieNode(deck, node) : false
+      },
+      addTimeline: (bpm = DEFAULT_BPM) => {
+        const count = effectiveTimelines(stateRef.current.loom).length
+        const id = newId()
+        act({
+          type: 'add_timeline',
+          id,
+          name: latest.current.t('loom.timeline.defaultName', { index: count + 1 }),
+          bpm,
+        })
+        return id
+      },
+      renameTimeline: (id: string, name: string) => act({ type: 'rename_timeline', id, name }),
+      setTimelineBpm: (id: string, bpm: number) => act({ type: 'set_timeline_bpm', id, bpm }),
+      removeTimeline: (id: string) => act({ type: 'remove_timeline', id }),
+      toggleExpand: (id: string, expanded?: boolean) =>
+        act({ type: 'toggle_expand', id, expanded }),
+      separateStems: async (id: string, model: StemModelPresetId = 'htdemucs') => {
+        const node = nodeOf(id)
+        if (!node || node.status !== 'ready' || !nodeHasAudio(node) || node.separatingStems) {
+          return
+        }
+        act({ type: 'separate_stems_start', id, model })
+        say('loom.status.separatingStems', { title: node.prompt, model })
+        try {
+          const wav = await loomSubmixClip(toPlyLoadSpecs(node), 0)
+          const plies = await separateClipToStems(wav, id, node.prompt, model)
+          act({ type: 'separate_stems_done', id, plies })
+          hotSwapNodeOnDecks(id)
+          say('loom.status.stemsSeparated', { title: node.prompt, count: plies.length })
+        } catch (error) {
+          act({ type: 'separate_stems_failed', id })
+          say('loom.status.stemSeparationFailed', { message: errorText(error) })
+        }
+      },
+      setPlyMix: (
+        id: string,
+        plyId: string,
+        patch: { gain?: number; muted?: boolean; solo?: boolean },
+      ) => {
+        const prev = nodeOf(id)
+        const wasStack = prev ? hasMultiPlyOrSlices(prev) : false
+        act({ type: 'set_ply_mix', id, plyId, ...patch })
+        const updated = nodeOf(id)
+        if (!updated) return
+        for (const deck of DECKS) {
+          if (stateRef.current.decks[deck].nodeId !== id) continue
+          if (wasStack) {
+            resolvedPlies(updated).forEach((p, idx) =>
+              setDeckPlyMix(deck, idx, p.gain, p.effectiveMuted),
+            )
+          } else {
+            hotSwapNodeOnDecks(id)
+          }
+        }
+      },
+      addPly: (id: string, ply: LoomPly) => {
+        act({ type: 'add_ply', id, ply })
+        hotSwapNodeOnDecks(id)
+      },
+      replacePly: (id: string, targetPlyId: string, newPly: LoomPly) => {
+        act({ type: 'replace_ply', id, targetPlyId, newPly, takeGroup: newId() })
+        hotSwapNodeOnDecks(id)
+      },
+      activatePlyTake: (id: string, plyId: string) => {
+        act({ type: 'activate_ply_take', id, plyId })
+        hotSwapNodeOnDecks(id, true)
+      },
+      removePly: (id: string, plyId: string) => {
+        act({ type: 'remove_ply', id, plyId })
+        hotSwapNodeOnDecks(id)
+      },
+      forkNode: (id: string) => {
+        const node = nodeOf(id)
+        if (!node) return null
+        const forkId = newId()
+        act({
+          type: 'fork_node',
+          id,
+          newId: forkId,
+          now: Date.now(),
+          promptSuffix: latest.current.t('loom.plies.forkSuffix'),
+        })
+        act({ type: 'select', id: forkId })
+        say('loom.status.forked', { title: node.prompt })
+        return forkId
+      },
+      dropPlyOnNode: (sourceNodeId: string, plyId: string, targetNodeId: string) => {
+        const src = nodeOf(sourceNodeId)
+        const tgt = nodeOf(targetNodeId)
+        const ply = src && resolvedPlies(src).find((p) => p.id === plyId)
+        if (!src || !tgt || !ply) return
+        act({
+          type: 'drop_ply_on_node',
+          sourceNodeId,
+          plyId,
+          targetNodeId,
+          newPlyId: newId(),
+        })
+        hotSwapNodeOnDecks(targetNodeId)
+        say('loom.status.plyDropped', { role: ply.label, title: tgt.prompt })
+      },
+      splitNode: (id: string, atBar?: number) => {
+        const node = nodeOf(id)
+        if (!node) return null
+        const bar = atBar ?? Math.floor((node.in + node.out) / 2)
+        const secondId = newId()
+        act({ type: 'split_node', id, atBar: bar, secondId, now: Date.now() })
+        if (nodeById(stateRef.current.loom.nodes, secondId)) {
+          say('loom.status.splitDone', { title: node.prompt, bar: bar - node.in + 1 })
+          return secondId
+        }
+        return null
+      },
+      setSlices: (id: string, slices: NodeSliceSchedule | null) => {
+        const prev = nodeOf(id)
+        const wasStack = prev ? hasMultiPlyOrSlices(prev) : false
+        act({ type: 'set_slices', id, slices })
+        const updated = nodeOf(id)
+        if (!updated) return
+        for (const deck of DECKS) {
+          if (stateRef.current.decks[deck].nodeId !== id) continue
+          if (wasStack && hasMultiPlyOrSlices(updated)) {
+            setDeckSlices(deck, toSliceScheduleDto(updated))
+          } else {
+            hotSwapNodeOnDecks(id)
+          }
+        }
+      },
+      inpaintDone: (
+        id: string,
+        result: { file?: string; durationSeconds?: number; plies?: LoomPly[] },
+      ) => {
+        act({ type: 'inpaint_done', id, ...result })
+        hotSwapNodeOnDecks(id)
+      },
+      renderLayer: async (
+        target:
+          | { mode: 'add_ply'; nodeId: string }
+          | { mode: 'replace_ply'; nodeId: string; targetPlyId: string },
+        form: WeaveForm,
+      ) => {
+        const node = nodeOf(target.nodeId)
+        if (!node || node.status !== 'ready' || !nodeHasAudio(node)) return
+        const chosenEngine = form.engine ?? 'mrt3'
+        const targetRoleStr = form.role ?? 'drums'
+        const plyRole: PlyRole =
+          targetRoleStr === 'drums'
+            ? 'drums'
+            : targetRoleStr === 'bass'
+              ? 'bass'
+              : targetRoleStr === 'vocals'
+                ? 'vocals'
+                : 'other'
+        say('loom.status.layerWorking', { title: node.prompt })
+        try {
+          const plies = effectivePlies(node)
+          const refSet = new Set(
+            form.refPlyIds && form.refPlyIds.length > 0
+              ? form.refPlyIds
+              : plies
+                  .filter(
+                    (p) =>
+                      !p.muted &&
+                      (target.mode !== 'replace_ply' || p.id !== target.targetPlyId),
+                  )
+                  .map((p) => p.id),
+          )
+          const refSpecs: PlyLoadSpec[] = plies
+            .filter((p) => refSet.has(p.id))
+            .map((p) => ({
+              source:
+                p.kind === 'ply'
+                  ? { kind: 'ply', name: p.file }
+                  : { kind: 'song', name: p.file },
+              bus: p.bus,
+              gain: p.gain,
+              muted: false,
+              rateRatio: p.rateRatio,
+            }))
+          const fullEndSec = Math.max(0.5, nodeEndSeconds(node))
+          let wav: ArrayBuffer
+          if (chosenEngine === 'mrt3') {
+            const inputAudio =
+              refSpecs.length > 0
+                ? await loomSubmixClip(refSpecs, 0, fullEndSec, 48000)
+                : undefined
+            const { prompts, promptAudio } = await buildWirePromptsForA2a(
+              form.prompts,
+              form.prompt,
+              node.bpm,
+              form.morphPrompts,
+              loomSubmixClip,
+            )
+            wav = await postLoomA2a(
+              { seconds: fullEndSec, prompts, role: targetRoleStr },
+              { inputAudio, promptAudio },
+            )
+          } else {
+            const stamped = `${form.prompt.trim().slice(0, GENERATE_PROMPT_MAX_LENGTH)}, ${Math.round(node.bpm)} BPM`
+            const steering: Sa3SteeringDraft = {
+              negativePrompt: form.sa3.negativePrompt ?? '',
+              guidance:
+                form.sa3.cfg !== undefined ||
+                form.sa3.apg !== undefined ||
+                form.sa3.negativePrompt?.trim()
+                  ? 'on'
+                  : 'off',
+              cfg: form.sa3.cfg ?? CFG_DEFAULT,
+              apg: form.sa3.apg ?? APG_DEFAULT,
+              seed: { mode: 'fixed', value: String(form.seed ?? mintSa3Seed()) },
+            }
+            const built = buildSongGeneration(
+              'advanced',
+              'track',
+              stamped,
+              fullEndSec,
+              form.loras,
+              steering,
+            )
+            const req = built.request as TrackGenerationRequest
+            req.init_noise_level = form.denoise ?? 0.75
+            if (form.prompts && form.prompts.filter((c) => c.kind === 'text').length > 1) {
+              req.prompts = form.prompts
+                .filter((c) => c.kind === 'text' && c.text.trim())
+                .map((c) => ({
+                  text: `${c.text.trim()}, ${Math.round(node.bpm)} BPM`,
+                  weight: c.weight,
+                }))
+            }
+            if (refSpecs.length > 0) {
+              const initAudio = await loomSubmixClip(refSpecs, 0, fullEndSec, 44100)
+              wav = await postSa3GenerateWithSource(req, initAudio)
+            } else {
+              delete req.init_noise_level
+              wav = await postSa3Generate(req)
+            }
+          }
+          const plyFile = await saveLoomPly(`${node.prompt}-${targetRoleStr}`, wav)
+          const newPly: LoomPly = {
+            id: newId(),
+            kind: 'ply',
+            file: plyFile,
+            label: targetRoleStr,
+            role: plyRole,
+            bus: busForRole(plyRole),
+            gain: 1,
+            muted: false,
+            sourceModel: chosenEngine,
+          }
+          if (target.mode === 'replace_ply') {
+            act({
+              type: 'replace_ply',
+              id: node.id,
+              targetPlyId: target.targetPlyId,
+              newPly,
+              takeGroup: newId(),
+            })
+          } else {
+            act({ type: 'add_ply', id: node.id, ply: newPly })
+            act({ type: 'toggle_expand', id: node.id, expanded: true })
+          }
+          hotSwapNodeOnDecks(node.id)
+          say('loom.status.layerDone', { role: newPly.label, title: node.prompt })
+        } catch (error) {
+          say('loom.status.layerFailed', { message: errorText(error) })
+        }
+      },
+      inpaint: async (
+        target:
+          | {
+              mode: 'inpaint'
+              nodeId: string
+              startBar: number
+              endBar: number
+              targetPlyId: string | null
+            }
+          | { mode: 'bridge_seam'; parentId: string; childId: string },
+        form: WeaveForm,
+      ) => {
+        const buildSa3Req = (bpm: number, seconds: number, range: [number, number]) => {
+          const stamped = `${form.prompt.trim().slice(0, GENERATE_PROMPT_MAX_LENGTH)}, ${Math.round(bpm)} BPM`
+          const steering: Sa3SteeringDraft = {
+            negativePrompt: form.sa3.negativePrompt ?? '',
+            guidance:
+              form.sa3.cfg !== undefined ||
+              form.sa3.apg !== undefined ||
+              form.sa3.negativePrompt?.trim()
+                ? 'on'
+                : 'off',
+            cfg: form.sa3.cfg ?? CFG_DEFAULT,
+            apg: form.sa3.apg ?? APG_DEFAULT,
+            seed: { mode: 'fixed', value: String(form.seed ?? mintSa3Seed()) },
+          }
+          const built = buildSongGeneration(
+            'advanced',
+            'track',
+            stamped,
+            seconds,
+            form.loras,
+            steering,
+          )
+          const req = built.request as TrackGenerationRequest
+          req.inpaint_range = range
+          return { req, stamped, recipe: built.recipe }
+        }
+
+        if (target.mode === 'bridge_seam') {
+          const parent = nodeOf(target.parentId)
+          const child = nodeOf(target.childId)
+          if (
+            !parent ||
+            !child ||
+            parent.status !== 'ready' ||
+            child.status !== 'ready' ||
+            !nodeHasAudio(parent) ||
+            !nodeHasAudio(child)
+          ) {
+            return
+          }
+          say('loom.status.inpaintWorking', { title: child.prompt })
+          try {
+            const bar = barSeconds(child.bpm)
+            const pEnd = nodeEndSeconds(parent)
+            const pStart = Math.max(0, pEnd - TAIL_BARS * bar)
+            const tailSec = Math.max(0.5, pEnd - pStart)
+            const cStart = nodeStartSeconds(child)
+            const cEnd = nodeEndSeconds(child)
+            const bodySec = Math.max(0.5, cEnd - cStart)
+            const [tailWav, bodyWav] = await Promise.all([
+              loomSubmixClip(toPlyLoadSpecs(parent), pStart, pEnd, 44100),
+              loomSubmixClip(toPlyLoadSpecs(child), cStart, cEnd, 44100),
+            ])
+            const combined44k = concatPcm16Wavs(tailWav, bodyWav)
+            const totalSec = tailSec + bodySec
+            const seamStart = Math.max(0, tailSec - 2 * bar)
+            const seamEnd = Math.min(totalSec, tailSec + 2 * bar)
+            const { req, stamped, recipe } = buildSa3Req(child.bpm, totalSec, [
+              seamStart,
+              seamEnd,
+            ])
+            const bridgedFull = await postSa3GenerateWithSource(req, combined44k)
+            const keepOffset = Math.max(0, tailSec - child.tailSeconds - child.in * bar)
+            const finalChildWav =
+              keepOffset > 0.01 ? sliceWavSeconds(bridgedFull, keepOffset) : bridgedFull
+            const durationSeconds = wavDurationSeconds(finalChildWav) ?? cEnd
+            const entry = await saveGeneratedSong(
+              { title: child.prompt, prompt: stamped, model: 'track', recipe },
+              finalChildWav,
+            )
+            let plies: LoomPly[] | undefined
+            if (child.plies && child.plies.length > 1) {
+              plies = await separateClipToStems(
+                finalChildWav,
+                child.id,
+                child.prompt,
+                'htdemucs',
+              )
+            }
+            act({
+              type: 'inpaint_done',
+              id: child.id,
+              file: entry.file,
+              durationSeconds,
+              ...(plies ? { plies } : {}),
+            })
+            hotSwapNodeOnDecks(child.id)
+            say('loom.status.inpaintDone', { title: child.prompt })
+          } catch (error) {
+            say('loom.status.inpaintFailed', { message: errorText(error) })
+          }
+          return
+        }
+
+        const node = nodeOf(target.nodeId)
+        if (!node || node.status !== 'ready' || !nodeHasAudio(node)) return
+        say('loom.status.inpaintWorking', { title: node.prompt })
+        try {
+          const rangeStartSec = barStartSeconds(node, target.startBar)
+          const rangeEndSec = Math.min(
+            nodeEndSeconds(node),
+            barStartSeconds(node, target.endBar),
+          )
+          const fullEndSec = Math.max(rangeEndSec, nodeEndSeconds(node))
+          if (rangeEndSec <= rangeStartSec) return
+
+          if (target.targetPlyId) {
+            const plies = effectivePlies(node)
+            const targetPly = plies.find((p) => p.id === target.targetPlyId)
+            if (!targetPly) return
+            const targetSpec: PlyLoadSpec = {
+              source:
+                targetPly.kind === 'ply'
+                  ? { kind: 'ply', name: targetPly.file }
+                  : { kind: 'song', name: targetPly.file },
+              bus: targetPly.bus,
+              gain: 1,
+              muted: false,
+              rateRatio: targetPly.rateRatio,
+            }
+            let patchedPlyWav: ArrayBuffer
+            if ((form.engine ?? 'mrt3') === 'mrt3') {
+              const origWav48k = await loomSubmixClip([targetSpec], 0, fullEndSec, 48000)
+              const prefixAudio =
+                rangeStartSec >= 0.08
+                  ? await loomSubmixClip([targetSpec], 0, rangeStartSec, 48000)
+                  : undefined
+              const siblingSpecs = toPlyLoadSpecs(node).filter(
+                (_, idx) => plies[idx]?.id !== targetPly.id,
+              )
+              const inputAudio =
+                siblingSpecs.length > 0
+                  ? await loomSubmixClip(siblingSpecs, 0, rangeEndSec, 48000)
+                  : undefined
+              const { prompts, promptAudio } = await buildWirePromptsForA2a(
+                form.prompts,
+                form.prompt,
+                node.bpm,
+                form.morphPrompts,
+                loomSubmixClip,
+              )
+              const mrt3Role =
+                targetPly.role === 'drums' || targetPly.role === 'bass'
+                  ? targetPly.role
+                  : 'other'
+              const patchWav = await postLoomA2a(
+                {
+                  seconds: rangeEndSec - rangeStartSec,
+                  prompts,
+                  role: form.role ?? mrt3Role,
+                  includePrefix: false,
+                },
+                { inputAudio, prefixAudio, promptAudio },
+              )
+              patchedPlyWav = spliceWavRange(
+                origWav48k,
+                patchWav,
+                rangeStartSec,
+                rangeEndSec,
+              )
+            } else {
+              const origWav44k = await loomSubmixClip([targetSpec], 0, fullEndSec, 44100)
+              const { req } = buildSa3Req(node.bpm, fullEndSec, [
+                rangeStartSec,
+                rangeEndSec,
+              ])
+              patchedPlyWav = await postSa3GenerateWithSource(req, origWav44k)
+            }
+            const plyFile = await saveLoomPly(
+              `${node.prompt}-${targetPly.label}-inpaint`,
+              patchedPlyWav,
+            )
+            const newPly: LoomPly = {
+              ...targetPly,
+              id: newId(),
+              kind: 'ply',
+              file: plyFile,
+              muted: false,
+              sourceModel: form.engine ?? 'mrt3',
+            }
+            act({
+              type: 'replace_ply',
+              id: node.id,
+              targetPlyId: targetPly.id,
+              newPly,
+              takeGroup: targetPly.takeGroup ?? newId(),
+            })
+            hotSwapNodeOnDecks(node.id)
+            say('loom.status.inpaintDone', { title: node.prompt })
+            return
+          }
+
+          // Full-node bar inpaint (SA3 --inpaint-range + automatic HTDemucs re-split if multi-ply)
+          const fullWav44k = await loomSubmixClip(
+            toPlyLoadSpecs(node),
+            0,
+            fullEndSec,
+            44100,
+          )
+          const { req, stamped, recipe } = buildSa3Req(node.bpm, fullEndSec, [
+            rangeStartSec,
+            rangeEndSec,
+          ])
+          const inpaintedWav = await postSa3GenerateWithSource(req, fullWav44k)
+          const durationSeconds = wavDurationSeconds(inpaintedWav) ?? fullEndSec
+          const entry = await saveGeneratedSong(
+            { title: node.prompt, prompt: stamped, model: 'track', recipe },
+            inpaintedWav,
+          )
+          let plies: LoomPly[] | undefined
+          if (node.plies && node.plies.length > 1) {
+            plies = await separateClipToStems(inpaintedWav, node.id, node.prompt, 'htdemucs')
+          }
+          act({
+            type: 'inpaint_done',
+            id: node.id,
+            file: entry.file,
+            durationSeconds,
+            ...(plies ? { plies } : {}),
+          })
+          hotSwapNodeOnDecks(node.id)
+          say('loom.status.inpaintDone', { title: node.prompt })
+        } catch (error) {
+          say('loom.status.inpaintFailed', { message: errorText(error) })
+        }
+      },
+      printLiveMrt3: async (sourceDeck: DeckId, bars: 8 | 16, bpm: number) => {
+        const deckIdx = sourceDeck === 'a' ? 0 : 1
+        const seconds = bars * barSeconds(bpm)
+        const raw = await invoke<number[] | null>('capture_sample', {
+          deck: deckIdx,
+          seconds,
+        }).catch(() => null)
+        if (!raw || raw.length < 2) return
+        const captured = Float32Array.from(raw)
+        const partner: DeckId = sourceDeck === 'a' ? 'b' : 'a'
+        const partnerNode = nodeOf(stateRef.current.decks[partner].nodeId)
+        if (partnerNode && partnerNode.status === 'ready') {
+          const totalFrames = Math.max(1, Math.round(nodeEndSeconds(partnerNode) * 48_000))
+          const startFrame = Math.max(
+            0,
+            Math.round(nodeStartSeconds(partnerNode) * 48_000),
+          )
+          const aligned = new Float32Array(totalFrames * 2)
+          const capFrames = Math.floor(captured.length / 2)
+          if (capFrames > 0) {
+            for (let f = startFrame; f < totalFrames; f++) {
+              const srcF = (f - startFrame) % capFrames
+              aligned[f * 2] = captured[srcF * 2]
+              aligned[f * 2 + 1] = captured[srcF * 2 + 1]
+            }
+          }
+          const wav = encodeFloat32StereoWav(aligned, 48_000)
+          const plyFile = await saveLoomPly(`${partnerNode.prompt}-live-mrt3`, wav)
+          const newPly: LoomPly = {
+            id: newId(),
+            kind: 'ply',
+            file: plyFile,
+            label: `live ${bars}b`,
+            role: 'other',
+            bus: 'other',
+            gain: 1,
+            muted: false,
+            sourceModel: 'mrt3_live',
+          }
+          act({ type: 'add_ply', id: partnerNode.id, ply: newPly })
+          act({ type: 'toggle_expand', id: partnerNode.id, expanded: true })
+          hotSwapNodeOnDecks(partnerNode.id)
+          say('loom.status.printedLive', { bars })
+        } else {
+          const wav = encodeFloat32StereoWav(captured, 48_000)
+          const durationSeconds = captured.length / 2 / 48_000
+          const title = `Live MRT3 (${bars}b)`
+          const entry = await saveGeneratedSong(
+            {
+              title,
+              prompt: `${title}, ${Math.round(bpm)} BPM`,
+              model: 'magenta',
+              recipe: {
+                version: 1,
+                engine: 'magenta',
+                prompt: title,
+                seconds: durationSeconds,
+                loras: [],
+              },
+            },
+            wav,
+          )
+          const id = newId()
+          act({
+            type: 'add_song',
+            id,
+            parentId: null,
+            file: entry.file,
+            title: entry.title,
+            bpm: Math.round(bpm),
+            durationSeconds,
+            prompt: title,
+            now: Date.now(),
+          })
+          act({ type: 'select', id })
+          say('loom.status.printedLive', { bars })
+        }
       },
       rename: (name: string) => act({ type: 'rename', name }),
       newLoom,

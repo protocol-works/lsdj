@@ -103,6 +103,10 @@ export function ModelManager() {
   const sa3Present = sa3.state !== 'missing'
   const sa3Ready = sa3.state === 'ready'
   const sa3Label = installLabel('sa3', '')
+  const stemsInstalled = new Map(
+    (status.stems?.installed ?? []).map((model) => [model.name, model.sizeBytes]),
+  )
+  const stemsInstallable = status.stems?.installable ?? []
 
   // Cancel while this row's install is in flight (label set), else its primary
   // action (Install / Repair, or nothing).
@@ -209,6 +213,46 @@ export function ModelManager() {
           </div>
         </div>
       </section>
+
+      {stemsInstallable.length > 0 && (
+        <section className="modelmgr__section">
+          <div className="modelmgr__section-head">
+            <h4 className="modelmgr__subheading">{t('modelManager.stems')}</h4>
+            <Button onClick={() => openModelFolder('stems')}>{t('modelManager.openFolder')}</Button>
+          </div>
+          {stemsInstallable.map((name) => {
+            const sizeBytes = stemsInstalled.get(name)
+            const label = installLabel('stems', name)
+            return (
+              <div className="modelmgr__row" key={name}>
+                <div className="modelmgr__row-main">
+                  <div className="modelmgr__name">
+                    {t(`modelManager.stemModel.${name}`, { defaultValue: name })}
+                  </div>
+                  <div className="modelmgr__meta">
+                    {sizeBytes !== undefined ? formatBytes(sizeBytes) : t('modelManager.notInstalled')}
+                  </div>
+                  {label && <div className="modelmgr__progress">{label}</div>}
+                </div>
+                {sizeBytes === undefined && (
+                  <div className="modelmgr__actions">
+                    {installAction(
+                      label,
+                      <Button
+                        variant="primary"
+                        onClick={() => onInstall('stems', name)}
+                        disabled={isInstalling}
+                      >
+                        {t('modelManager.install')}
+                      </Button>,
+                    )}
+                  </div>
+                )}
+              </div>
+            )
+          })}
+        </section>
+      )}
     </div>
   )
 }

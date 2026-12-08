@@ -73,6 +73,27 @@ pub const GEN_TEMPERATURE_MAX: f32 = 3.0;
 pub const GEN_TOP_K_MIN: u32 = 1;
 pub const GEN_TOP_K_MAX: u32 = 1024;
 
+/// The reset-to-default baseline for MRT3 live audio-to-audio accompaniment
+/// params (`docs/spike-mrt3.md`), matching the `magenta-realtime` v3.0.0
+/// `hello_a2a` / `MagentaRTSystemA2AMlxfn` operating point. Cross-boundary
+/// duplication that must stay in step: `backend/lsdj/engine.py` (`A2A_*`) and
+/// `frontend/src/deck/PerformanceDrawer.tsx` (`A2A_FALLBACK`).
+pub const DEFAULT_A2A_TEMPERATURE: f32 = 1.0;
+pub const DEFAULT_A2A_TOP_K: u32 = 30;
+pub const DEFAULT_A2A_CFG_MUSICCOCA: f32 = 1.4;
+pub const DEFAULT_A2A_CFG_AUDIO: f32 = 0.6;
+pub const DEFAULT_A2A_CFG_ROLE: f32 = 3.6;
+
+// Exposed slider bounds for MRT3 audio-to-audio CFG scales (`hello_a2a` UI +
+// `MagentaRTSystemA2AMlxfn` quantized guidance grids): prompt (`cfg_musiccoca`)
+// and role (`cfg_role`) share [0, 4], input audio (`cfg_audio`) is [0, 2].
+pub const A2A_CFG_STYLE_MIN: f32 = 0.0;
+pub const A2A_CFG_STYLE_MAX: f32 = 4.0;
+pub const A2A_CFG_AUDIO_MIN: f32 = 0.0;
+pub const A2A_CFG_AUDIO_MAX: f32 = 2.0;
+pub const A2A_CFG_ROLE_MIN: f32 = 0.0;
+pub const A2A_CFG_ROLE_MAX: f32 = 4.0;
+
 /// A Color FX kind as it appears in the snapshot — a serde camelCase enum mirroring
 /// the frontend `FxKind` (the six `fx.ts` effects), so the projection names the
 /// effect by intent rather than a magic index. `Deserialize` too — it
@@ -429,6 +450,248 @@ impl GenerationField {
     }
 }
 
+/// Target accompaniment stem role for an MRT3 audio-to-audio deck: one of the
+/// 7 non-empty subsets of `{bass, drums, other}` in `magenta-rt` v3.0.0's
+/// canonical `"+"`-joined alphabetical wire order. `None` on [`A2aSnap::role`]
+/// means masked/auto (`-1` on the model wire — the model chooses roles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum A2aRoleSnap {
+    #[serde(rename = "bass")]
+    Bass,
+    #[serde(rename = "drums")]
+    Drums,
+    #[serde(rename = "other")]
+    Other,
+    #[serde(rename = "bass+drums")]
+    BassDrums,
+    #[serde(rename = "bass+other")]
+    BassOther,
+    #[serde(rename = "drums+other")]
+    DrumsOther,
+    #[serde(rename = "bass+drums+other")]
+    BassDrumsOther,
+}
+
+impl A2aRoleSnap {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            A2aRoleSnap::Bass => "bass",
+            A2aRoleSnap::Drums => "drums",
+            A2aRoleSnap::Other => "other",
+            A2aRoleSnap::BassDrums => "bass+drums",
+            A2aRoleSnap::BassOther => "bass+other",
+            A2aRoleSnap::DrumsOther => "drums+other",
+            A2aRoleSnap::BassDrumsOther => "bass+drums+other",
+        }
+    }
+}
+
+/// An A2A role argument crossing IPC or MCP (`set_deck_a2a` / `set_a2a`):
+/// includes `"auto"` explicitly so a partial patch (`Option<A2aRoleArg>`)
+/// cleanly distinguishes "leave role unchanged" (`None`) from "clear role back
+/// to auto/masked" (`Some(A2aRoleArg::Auto)`), without nested `Option`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum A2aRoleArg {
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "bass")]
+    Bass,
+    #[serde(rename = "drums")]
+    Drums,
+    #[serde(rename = "other")]
+    Other,
+    #[serde(rename = "bass+drums")]
+    BassDrums,
+    #[serde(rename = "bass+other")]
+    BassOther,
+    #[serde(rename = "drums+other")]
+    DrumsOther,
+    #[serde(rename = "bass+drums+other")]
+    BassDrumsOther,
+}
+
+impl From<A2aRoleArg> for Option<A2aRoleSnap> {
+    fn from(arg: A2aRoleArg) -> Self {
+        match arg {
+            A2aRoleArg::Auto => None,
+            A2aRoleArg::Bass => Some(A2aRoleSnap::Bass),
+            A2aRoleArg::Drums => Some(A2aRoleSnap::Drums),
+            A2aRoleArg::Other => Some(A2aRoleSnap::Other),
+            A2aRoleArg::BassDrums => Some(A2aRoleSnap::BassDrums),
+            A2aRoleArg::BassOther => Some(A2aRoleSnap::BassOther),
+            A2aRoleArg::DrumsOther => Some(A2aRoleSnap::DrumsOther),
+            A2aRoleArg::BassDrumsOther => Some(A2aRoleSnap::BassDrumsOther),
+        }
+    }
+}
+
+/// A deck's MRT3 audio-to-audio accompaniment config and live follow status
+/// (`docs/spike-mrt3.md`). Persisted in `settings.json` (excluding the derived
+/// live status `following_live`), re-asserted to an MRT3 worker on `ready`, and
+/// projected down for the drawer controls.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct A2aSnap {
+    /// Whether this deck wants to tap and accompany the opposite deck when the
+    /// opposite deck is producing audio.
+    pub follow: bool,
+    /// Derived live status: whether [`crate::a2a::A2aCoordinator`] is actively
+    /// streaming opposite-deck audio into the MRT3 worker right now (`false`
+    /// when standalone or waiting for the opposite deck to play).
+    #[serde(skip_deserializing)]
+    pub following_live: bool,
+    /// Target accompaniment stem role (`None` = auto/masked).
+    pub role: Option<A2aRoleSnap>,
+    /// Sampling temperature (randomness).
+    pub temperature: f32,
+    /// Sampling top-k.
+    pub top_k: u32,
+    /// Prompt/style adherence (`cfg_musiccoca`), `[0, 4]`.
+    pub cfg_musiccoca: f32,
+    /// Input-audio adherence (`cfg_audio`), `[0, 2]`.
+    pub cfg_audio: f32,
+    /// Role adherence (`cfg_role`), `[0, 4]`.
+    pub cfg_role: f32,
+}
+
+impl Default for A2aSnap {
+    fn default() -> Self {
+        A2aSnap {
+            follow: true,
+            following_live: false,
+            role: None,
+            temperature: DEFAULT_A2A_TEMPERATURE,
+            top_k: DEFAULT_A2A_TOP_K,
+            cfg_musiccoca: DEFAULT_A2A_CFG_MUSICCOCA,
+            cfg_audio: DEFAULT_A2A_CFG_AUDIO,
+            cfg_role: DEFAULT_A2A_CFG_ROLE,
+        }
+    }
+}
+
+fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+impl A2aSnap {
+    /// Clamp every numeric field to its exposed range (`docs/spike-mrt3.md`).
+    pub fn clamped(self) -> Self {
+        A2aSnap {
+            follow: self.follow,
+            following_live: self.following_live,
+            role: self.role,
+            temperature: clamp_finite(
+                self.temperature,
+                GEN_TEMPERATURE_MIN,
+                GEN_TEMPERATURE_MAX,
+                DEFAULT_A2A_TEMPERATURE,
+            ),
+            top_k: self.top_k.clamp(GEN_TOP_K_MIN, GEN_TOP_K_MAX),
+            cfg_musiccoca: clamp_finite(
+                self.cfg_musiccoca,
+                A2A_CFG_STYLE_MIN,
+                A2A_CFG_STYLE_MAX,
+                DEFAULT_A2A_CFG_MUSICCOCA,
+            ),
+            cfg_audio: clamp_finite(
+                self.cfg_audio,
+                A2A_CFG_AUDIO_MIN,
+                A2A_CFG_AUDIO_MAX,
+                DEFAULT_A2A_CFG_AUDIO,
+            ),
+            cfg_role: clamp_finite(
+                self.cfg_role,
+                A2A_CFG_ROLE_MIN,
+                A2A_CFG_ROLE_MAX,
+                DEFAULT_A2A_CFG_ROLE,
+            ),
+        }
+    }
+}
+
+/// A partial edit to a deck's MRT3 audio-to-audio config: merged onto the
+/// authoritative copy under the note-steering lock, then clamped.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct A2aPatch {
+    pub follow: Option<bool>,
+    pub role: Option<A2aRoleArg>,
+    pub temperature: Option<f32>,
+    pub top_k: Option<u32>,
+    pub cfg_musiccoca: Option<f32>,
+    pub cfg_audio: Option<f32>,
+    pub cfg_role: Option<f32>,
+}
+
+impl A2aPatch {
+    pub fn apply(self, mut base: A2aSnap) -> A2aSnap {
+        if let Some(follow) = self.follow {
+            base.follow = follow;
+        }
+        if let Some(role) = self.role {
+            base.role = role.into();
+        }
+        if let Some(v) = self.temperature {
+            base.temperature = v;
+        }
+        if let Some(v) = self.top_k {
+            base.top_k = v;
+        }
+        if let Some(v) = self.cfg_musiccoca {
+            base.cfg_musiccoca = v;
+        }
+        if let Some(v) = self.cfg_audio {
+            base.cfg_audio = v;
+        }
+        if let Some(v) = self.cfg_role {
+            base.cfg_role = v;
+        }
+        base
+    }
+}
+
+/// One MRT3 numeric param, for per-knob reset-to-default (`reset_deck_a2a`).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum A2aField {
+    Temperature,
+    TopK,
+    CfgMusiccoca,
+    CfgAudio,
+    CfgRole,
+}
+
+impl A2aField {
+    pub fn reset_patch(self) -> A2aPatch {
+        match self {
+            A2aField::Temperature => A2aPatch {
+                temperature: Some(DEFAULT_A2A_TEMPERATURE),
+                ..A2aPatch::default()
+            },
+            A2aField::TopK => A2aPatch {
+                top_k: Some(DEFAULT_A2A_TOP_K),
+                ..A2aPatch::default()
+            },
+            A2aField::CfgMusiccoca => A2aPatch {
+                cfg_musiccoca: Some(DEFAULT_A2A_CFG_MUSICCOCA),
+                ..A2aPatch::default()
+            },
+            A2aField::CfgAudio => A2aPatch {
+                cfg_audio: Some(DEFAULT_A2A_CFG_AUDIO),
+                ..A2aPatch::default()
+            },
+            A2aField::CfgRole => A2aPatch {
+                cfg_role: Some(DEFAULT_A2A_CFG_ROLE),
+                ..A2aPatch::default()
+            },
+        }
+    }
+}
+
 /// One deck's state in the store: the mixer channel plus the realtime-deck
 /// read-backs the store mirrors (model / playing). Not `Copy` — `model` is a
 /// `String`.
@@ -510,6 +773,10 @@ pub struct DeckSnap {
     /// sampling/guidance params, written through the note-steering service and
     /// re-sent to a fresh worker on `ready`. Deck config that persists.
     pub generation: GenerationSnap,
+    /// The deck's MRT3 audio-to-audio accompaniment config and live follow
+    /// status (`docs/spike-mrt3.md`). Deck config that persists (except
+    /// `following_live`), re-sent to an MRT3 worker on `ready`.
+    pub a2a: A2aSnap,
     /// The deck's live beat analysis (ADR-0025) — a shell-written measurement,
     /// blank until the honesty gate acquires.
     pub analysis: AnalysisSnap,
@@ -523,6 +790,9 @@ pub struct DeckSnap {
     /// translator (the state's origin); the webview's copy projects it for
     /// the cross-deck jog steering until Phase D consolidates.
     pub shift_held: bool,
+    /// Sticky DJ stem kills (`[drums, bass, other, vocals]`) for multi-ply
+    /// playback stacks. Persists across node seam swaps and track loads.
+    pub stem_kills: [bool; lsdj_engine::STEM_BUS_COUNT],
 }
 
 impl Default for DeckSnap {
@@ -558,10 +828,12 @@ impl Default for DeckSnap {
             drums: None,
             drums_strength: DEFAULT_DRUM_STRENGTH,
             generation: GenerationSnap::default(),
+            a2a: A2aSnap::default(),
             analysis: AnalysisSnap::default(),
             worker_died: false,
             switching_model: false,
             shift_held: false,
+            stem_kills: [false; lsdj_engine::STEM_BUS_COUNT],
         }
     }
 }
@@ -660,6 +932,12 @@ impl InterfaceState {
     pub fn set_trim(&mut self, deck: usize, db: f32) {
         if let Some(d) = self.deck_mut(deck) {
             d.trim_db = db;
+        }
+    }
+
+    pub fn set_stem_kills(&mut self, deck: usize, kills: [bool; lsdj_engine::STEM_BUS_COUNT]) {
+        if let Some(d) = self.deck_mut(deck) {
+            d.stem_kills = kills;
         }
     }
 
@@ -978,6 +1256,26 @@ impl InterfaceState {
         }
     }
 
+    /// Record a deck's authored MRT3 accompaniment config, preserving the
+    /// coordinator-owned `following_live` read-back.
+    pub fn set_a2a(&mut self, deck: usize, a2a: A2aSnap) {
+        if let Some(d) = self.deck_mut(deck) {
+            let following_live = d.a2a.following_live;
+            d.a2a = A2aSnap {
+                following_live,
+                ..a2a
+            };
+        }
+    }
+
+    /// Record whether [`crate::a2a::A2aCoordinator`] is actively streaming
+    /// cross-deck audio into this deck's MRT3 worker right now.
+    pub fn set_a2a_following_live(&mut self, deck: usize, following_live: bool) {
+        if let Some(d) = self.deck_mut(deck) {
+            d.a2a.following_live = following_live;
+        }
+    }
+
     /// Record a deck's live beat analysis (ADR-0025) — a measurement the
     /// shell's analysis thread writes; nothing forwards to the engine here
     /// (the thread drives the echo clock through the [`Host`] itself).
@@ -1157,6 +1455,10 @@ impl InterfaceStore {
         self.mutate(|s| s.set_trim(deck, db));
     }
 
+    pub fn set_stem_kills(&self, deck: usize, kills: [bool; lsdj_engine::STEM_BUS_COUNT]) {
+        self.mutate(|s| s.set_stem_kills(deck, kills));
+    }
+
     pub fn set_cue(&self, deck: usize, on: bool) {
         self.mutate(|s| s.set_cue(deck, on));
     }
@@ -1317,6 +1619,17 @@ impl InterfaceStore {
         self.mutate(move |s| s.set_generation(deck, generation));
     }
 
+    /// Set a deck's authored MRT3 audio-to-audio accompaniment config,
+    /// preserving the coordinator's `following_live` status.
+    pub fn set_deck_a2a(&self, deck: usize, a2a: A2aSnap) {
+        self.mutate(move |s| s.set_a2a(deck, a2a));
+    }
+
+    /// Set a deck's live MRT3 cross-deck follow status (`following_live`).
+    pub fn set_deck_a2a_following_live(&self, deck: usize, following_live: bool) {
+        self.mutate(move |s| s.set_a2a_following_live(deck, following_live));
+    }
+
     /// Record a deck's live beat analysis (ADR-0025) — written by the shell's
     /// analysis thread at the estimate cadence; the no-change suppression in
     /// [`InterfaceStore::mutate`] keeps a held (or blank) reading silent.
@@ -1380,7 +1693,66 @@ mod tests {
             assert_eq!(deck.drums, None);
             assert_eq!(deck.drums_strength, DEFAULT_DRUM_STRENGTH);
             assert_eq!(deck.generation, GenerationSnap::default());
+            assert_eq!(deck.a2a, A2aSnap::default());
         }
+    }
+
+    #[test]
+    fn a2a_params_clamp_patch_reset_and_preserve_following_live() {
+        let over = A2aSnap {
+            follow: false,
+            following_live: true,
+            role: Some(A2aRoleSnap::BassDrums),
+            temperature: 9.0,
+            top_k: 9999,
+            cfg_musiccoca: 7.0,
+            cfg_audio: 5.0,
+            cfg_role: 8.0,
+        }
+        .clamped();
+        assert_eq!(over.temperature, GEN_TEMPERATURE_MAX);
+        assert_eq!(over.top_k, GEN_TOP_K_MAX);
+        assert_eq!(over.cfg_musiccoca, A2A_CFG_STYLE_MAX);
+        assert_eq!(over.cfg_audio, A2A_CFG_AUDIO_MAX);
+        assert_eq!(over.cfg_role, A2A_CFG_ROLE_MAX);
+
+        let patched = A2aPatch {
+            role: Some(A2aRoleArg::DrumsOther),
+            cfg_audio: Some(1.2),
+            ..A2aPatch::default()
+        }
+        .apply(A2aSnap::default());
+        assert_eq!(patched.role, Some(A2aRoleSnap::DrumsOther));
+        assert_eq!(patched.role.unwrap().as_wire_str(), "drums+other");
+        assert_eq!(patched.cfg_audio, 1.2);
+        assert_eq!(patched.cfg_role, DEFAULT_A2A_CFG_ROLE);
+
+        let cleared_role = A2aPatch {
+            role: Some(A2aRoleArg::Auto),
+            ..A2aPatch::default()
+        }
+        .apply(patched);
+        assert_eq!(cleared_role.role, None);
+
+        let reset = A2aField::CfgAudio.reset_patch().apply(cleared_role);
+        assert_eq!(reset.cfg_audio, DEFAULT_A2A_CFG_AUDIO);
+
+        let mut state = InterfaceState::default();
+        state.set_a2a_following_live(1, true);
+        state.set_a2a(
+            1,
+            A2aSnap {
+                follow: true,
+                following_live: false,
+                role: Some(A2aRoleSnap::Bass),
+                ..A2aSnap::default()
+            },
+        );
+        assert!(
+            state.decks[1].a2a.following_live,
+            "authored config edits must preserve coordinator following_live"
+        );
+        assert_eq!(state.decks[1].a2a.role, Some(A2aRoleSnap::Bass));
     }
 
     #[test]

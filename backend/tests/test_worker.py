@@ -70,6 +70,28 @@ class FakeEngine:
             raise ValueError("bad generation params")
         self.generation.append((temperature, top_k, cfg_musiccoca, cfg_notes))
 
+    def set_a2a_params(
+        self, role, temperature, top_k, cfg_musiccoca, cfg_audio, cfg_role
+    ):
+        if getattr(self, "fail_set_a2a", False):
+            raise ValueError("bad a2a params")
+        if not hasattr(self, "a2a_params"):
+            self.a2a_params = []
+        self.a2a_params.append(
+            (role, temperature, top_k, cfg_musiccoca, cfg_audio, cfg_role)
+        )
+
+    def reset_a2a_encoder(self):
+        self.encoder_resets = getattr(self, "encoder_resets", 0) + 1
+
+    def generate_a2a_chunk(self, pcm):
+        if self.fail_generate:
+            raise RuntimeError("a2a inference blew up")
+        if not hasattr(self, "a2a_inputs"):
+            self.a2a_inputs = []
+        self.a2a_inputs.append(pcm)
+        return pcm
+
     def generate_chunk(self):
         if self.fail_generate:
             raise RuntimeError("inference blew up")
@@ -387,3 +409,41 @@ def test_render_clip_with_no_clip_queue_is_dropped_not_fatal():
     harness.send(type="shutdown")
     harness.thread.join(timeout=2)
     assert not harness.thread.is_alive()
+
+
+def test_a2a_mode_streams_epoch_tagged_audio_and_ignores_stale_epochs(deck):
+    deck.send(
+        type="set_a2a_params",
+        role="drums",
+        temperature=1.0,
+        top_k=30,
+        cfg_musiccoca=1.4,
+        cfg_audio=0.6,
+        cfg_role=3.6,
+    )
+    assert deck.next_event("a2a_params_applied")["effective_from_chunk"] == 0
+    assert deck.engine.a2a_params[-1] == ("drums", 1.0, 30, 1.4, 0.6, 3.6)
+
+    deck.send(type="set_a2a_active", active=True, epoch=7)
+    deck.send(type="play")
+    # Stale epoch 6 input is ignored; epoch 7 input produces tagged a2a_audio.
+    deck.send(type="a2a_input", epoch=6, pcm=b"\x11" * 32)
+    deck.send(type="a2a_input", epoch=7, pcm=b"\x22" * 32)
+
+    deadline = time.monotonic() + 3.0
+    got = None
+    while time.monotonic() < deadline:
+        try:
+            kind, payload = deck.out_queue.get(timeout=0.1)
+        except queue.Empty:
+            continue
+        if kind == "a2a_audio":
+            got = payload
+            break
+    assert got == (7, b"\x22" * 32)
+    assert deck.engine.a2a_inputs == [b"\x22" * 32]
+    assert deck.engine.encoder_resets == 1
+
+    # Falling back to standalone resumes normal free-running audio.
+    deck.send(type="set_a2a_active", active=False)
+    assert deck.next_event("audio") == FAKE_PCM

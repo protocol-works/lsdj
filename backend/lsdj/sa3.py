@@ -9,6 +9,7 @@ stacks next to the two deck workers.
 """
 
 import asyncio
+import json
 import os
 import pathlib
 import tempfile
@@ -174,11 +175,81 @@ def readiness(env: dict | None = None, home: pathlib.Path | None = None) -> dict
     return {"state": STATE_MISSING, "checkout": None, "mlx_dir": None}
 
 
+_BLEND_RUNNER_PY = """import json, os, runpy, sys
+
+mlx_dir = sys.argv[1]
+sa3_script = sys.argv[2]
+prompts_json = sys.argv[3]
+target_prompt = sys.argv[4]
+sys.argv = [sa3_script] + sys.argv[5:]
+if mlx_dir not in sys.path:
+    sys.path.insert(0, mlx_dir)
+
+with open(prompts_json, "r", encoding="utf-8") as fh:
+    weighted = json.load(fh)
+
+try:
+    import mlx.core as mx
+    from models.defs import t5gemma_mlx as _t5_mod
+
+    def _wrap_encode(orig_encode):
+        def _blended_encode(self_or_text, *args, **kwargs):
+            # Support both bound method (self, text, ...) and function (text, ...)
+            is_method = not isinstance(self_or_text, (str, list))
+            prompt_arg = args[0] if is_method and args else self_or_text
+            if prompt_arg != target_prompt:
+                return orig_encode(self_or_text, *args, **kwargs)
+            rest = args[1:] if is_method else args
+            encoded = []
+            total_w = 0.0
+            max_len = 0
+            for item in weighted:
+                w = float(item["weight"])
+                if w <= 0:
+                    continue
+                res = (
+                    orig_encode(self_or_text, item["text"], *rest, **kwargs)
+                    if is_method
+                    else orig_encode(item["text"], *rest, **kwargs)
+                )
+                hidden, mask = res if isinstance(res, tuple) else (res, None)
+                max_len = max(max_len, int(hidden.shape[1]))
+                encoded.append((hidden, mask, w))
+                total_w += w
+            if not encoded or total_w <= 0:
+                return orig_encode(self_or_text, *args, **kwargs)
+            blended_h = None
+            blended_m = None
+            for hidden, mask, w in encoded:
+                pad_len = max_len - int(hidden.shape[1])
+                if pad_len > 0:
+                    hidden = mx.pad(hidden, [(0, 0), (0, pad_len), (0, 0)])
+                    if mask is not None:
+                        mask = mx.pad(mask, [(0, 0), (0, pad_len)])
+                term = hidden * (w / total_w)
+                blended_h = term if blended_h is None else (blended_h + term)
+                if mask is not None:
+                    blended_m = mask if blended_m is None else mx.maximum(blended_m, mask)
+            return (blended_h, blended_m) if blended_m is not None else blended_h
+        return _blended_encode
+
+    for _cls_name in dir(_t5_mod):
+        _obj = getattr(_t5_mod, _cls_name)
+        if isinstance(_obj, type) and hasattr(_obj, "encode"):
+            setattr(_obj, "encode", _wrap_encode(getattr(_obj, "encode")))
+except Exception:
+    pass
+
+runpy.run_path(sa3_script, run_name="__main__")
+"""
+
+
 async def generate(
     prompt: str,
     seconds: float,
     kind: str,
     *,
+    prompts: Sequence[tuple[str, float]] | None = None,
     init_audio: bytes | None = None,
     init_noise_level: float | None = None,
     inpaint_range: tuple[float, float] | None = None,
@@ -201,22 +272,46 @@ async def generate(
     async with _generation_lock:
         with tempfile.TemporaryDirectory(prefix="sa3-") as tmp:
             out_path = pathlib.Path(tmp) / "out.wav"
-            argv = [
-                str(mlx_dir / ".venv" / "bin" / "python"),
-                str(mlx_dir / "scripts" / "sa3_mlx.py"),
-                "--prompt",
-                prompt,
-                "--dit",
-                KINDS[kind],
-                "--decoder",
-                DECODERS[kind],
-                "--seconds",
-                f"{seconds:g}",
-                "--steps",
-                str(SAMPLER_STEPS),
-                "--out",
-                str(out_path),
-            ]
+            sa3_script = str(mlx_dir / "scripts" / "sa3_mlx.py")
+            if prompts is not None and len(prompts) > 1:
+                runner_path = pathlib.Path(tmp) / "blend_runner.py"
+                prompts_path = pathlib.Path(tmp) / "prompts.json"
+                runner_path.write_text(_BLEND_RUNNER_PY, encoding="utf-8")
+                prompts_path.write_text(
+                    json.dumps(
+                        [{"text": text, "weight": weight} for text, weight in prompts]
+                    ),
+                    encoding="utf-8",
+                )
+                argv = [
+                    str(mlx_dir / ".venv" / "bin" / "python"),
+                    str(runner_path),
+                    str(mlx_dir),
+                    sa3_script,
+                    str(prompts_path),
+                    prompt,
+                ]
+            else:
+                argv = [
+                    str(mlx_dir / ".venv" / "bin" / "python"),
+                    sa3_script,
+                ]
+            argv.extend(
+                [
+                    "--prompt",
+                    prompt,
+                    "--dit",
+                    KINDS[kind],
+                    "--decoder",
+                    DECODERS[kind],
+                    "--seconds",
+                    f"{seconds:g}",
+                    "--steps",
+                    str(SAMPLER_STEPS),
+                    "--out",
+                    str(out_path),
+                ]
+            )
             if init_audio is not None:
                 init_path = pathlib.Path(tmp) / "init.wav"
                 init_path.write_bytes(init_audio)

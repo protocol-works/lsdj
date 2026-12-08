@@ -29,10 +29,11 @@ use tauri::{AppHandle, Manager};
 use lsdj_engine::host::Host;
 use lsdj_engine::{DECK_COUNT, SAMPLE_RATE};
 
+use crate::models;
 use crate::sidecar::Sidecars;
 use crate::store::{
-    GenerationField, GenerationPatch, GenerationSnap, InterfaceStore, NoteModeSnap,
-    NoteSteeringSnap, PerformanceSnap, ScaleSnap, DEFAULT_DRUM_STRENGTH,
+    A2aField, A2aPatch, A2aSnap, GenerationField, GenerationPatch, GenerationSnap, InterfaceStore,
+    NoteModeSnap, NoteSteeringSnap, PerformanceSnap, ScaleSnap, DEFAULT_DRUM_STRENGTH,
 };
 
 /// The wire multihot width (one slot per MIDI pitch, docs/spike-mrt2.md).
@@ -185,6 +186,22 @@ fn generation_wire(g: GenerationSnap) -> String {
     .to_string()
 }
 
+/// The wire message for MRT3 audio-to-audio accompaniment params
+/// (`docs/spike-mrt3.md`): role + sampling + the three A2A guidance scales in
+/// one atomic control frame.
+fn a2a_wire(a2a: A2aSnap) -> String {
+    json!({
+        "type": "set_a2a_params",
+        "role": a2a.role.map(|r| r.as_wire_str()),
+        "temperature": a2a.temperature,
+        "top_k": a2a.top_k,
+        "cfg_musiccoca": a2a.cfg_musiccoca,
+        "cfg_audio": a2a.cfg_audio,
+        "cfg_role": a2a.cfg_role,
+    })
+    .to_string()
+}
+
 /// Seconds until the next beat, from the deck's gated clock (ADR-0025): the
 /// anchor is a pushed-frame index, `origin` the engine context-frame count
 /// captured at the stream reset, `context` the engine frame clock now. `None`
@@ -243,6 +260,10 @@ struct DeckState {
     /// `ready` (not the play edge: unlike drums these do not reset on play).
     /// Named `_params` to avoid the onset scheduler's `generation` stamp above.
     generation_params: GenerationSnap,
+    /// The authored MRT3 audio-to-audio accompaniment params (`docs/spike-mrt3.md`).
+    /// Deck config like `generation_params` — survives `clear_holds` and is
+    /// re-sent to an MRT3 worker on `ready`.
+    a2a_params: A2aSnap,
     /// Held pitches with source refcounts — a pad triad and a keyboard note
     /// may hold the same pitch; it stays held until every holder releases.
     held: BTreeMap<u8, u32>,
@@ -416,6 +437,20 @@ impl NoteSteering {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<DeckState>> {
         self.decks.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether `deck` currently runs an MRT3 audio-to-audio model in the store.
+    fn deck_is_a2a(&self, deck: usize) -> bool {
+        self.app
+            .try_state::<InterfaceStore>()
+            .and_then(|store| {
+                store
+                    .snapshot()
+                    .decks
+                    .get(deck)
+                    .and_then(|d| d.model.clone())
+            })
+            .is_some_and(|model| models::is_a2a_model(&model))
     }
 
     /// A KEYBOARD-bank pad edge from the controller. A press on an unarmed
@@ -608,7 +643,7 @@ impl NoteSteering {
     /// messages make safe. Read + enqueue under the one lock, like the setters,
     /// so a concurrent author can't interleave.
     pub fn reassert_drums(&self, deck: usize) {
-        if deck >= DECK_COUNT {
+        if deck >= DECK_COUNT || self.deck_is_a2a(deck) {
             return;
         }
         self.send_control(deck, &drums_wire(self.lock()[deck].drums));
@@ -625,12 +660,15 @@ impl NoteSteering {
         if deck >= DECK_COUNT {
             return;
         }
+        let is_a2a = self.deck_is_a2a(deck);
         let merged;
         {
             let mut decks = self.lock();
             merged = patch.apply(decks[deck].generation_params).clamped();
             decks[deck].generation_params = merged;
-            self.send_control(deck, &generation_wire(merged));
+            if !is_a2a {
+                self.send_control(deck, &generation_wire(merged));
+            }
         }
         if let Some(store) = self.app.try_state::<InterfaceStore>() {
             store.set_deck_generation(deck, merged);
@@ -644,21 +682,78 @@ impl NoteSteering {
         self.patch_generation(deck, field.reset_patch());
     }
 
-    /// Re-send the authored generation params to a fresh worker (issue #84),
-    /// poked on the worker's `ready` event. Unlike the drums the worker never
-    /// resets these on play/stop, so `ready` (a new worker at the reference
-    /// baseline) is the only moment they must be re-sent — which also covers a
-    /// `render_clip` on a stopped deck before its first play. Read + enqueue
-    /// under the one lock, like the setters.
-    pub fn reassert_generation(&self, deck: usize) {
+    /// MRT3 live accompaniment params (`docs/spike-mrt3.md`): merges a partial
+    /// edit onto the authoritative copy, clamps numeric fields, sends
+    /// `set_a2a_params` when the deck runs an A2A model, and mirrors the store.
+    /// If the user explicitly turns `follow` ON while the opposite deck is
+    /// actively following this deck, clears `follow` on the opposite deck so
+    /// follower direction hands over cleanly without a circular tap.
+    pub fn patch_a2a(&self, deck: usize, patch: A2aPatch) {
         if deck >= DECK_COUNT {
             return;
         }
-        self.send_control(deck, &generation_wire(self.lock()[deck].generation_params));
+        let is_a2a = self.deck_is_a2a(deck);
+        let other_following_live = patch.follow == Some(true)
+            && DECK_COUNT == 2
+            && self
+                .app
+                .try_state::<InterfaceStore>()
+                .and_then(|store| {
+                    store
+                        .snapshot()
+                        .decks
+                        .get(1 - deck)
+                        .map(|d| d.a2a.following_live)
+                })
+                .unwrap_or(false);
+        let merged;
+        let mut cleared_other: Option<(usize, A2aSnap)> = None;
+        {
+            let mut decks = self.lock();
+            merged = patch.apply(decks[deck].a2a_params).clamped();
+            decks[deck].a2a_params = merged;
+            if is_a2a {
+                self.send_control(deck, &a2a_wire(merged));
+            }
+            if other_following_live {
+                let other = 1 - deck;
+                decks[other].a2a_params.follow = false;
+                cleared_other = Some((other, decks[other].a2a_params));
+            }
+        }
+        if let Some(store) = self.app.try_state::<InterfaceStore>() {
+            if let Some((other, other_snap)) = cleared_other {
+                store.set_deck_a2a(other, other_snap);
+            }
+            store.set_deck_a2a(deck, merged);
+        }
+    }
+
+    /// Reset one MRT3 param to its reference baseline (`reset_deck_a2a`).
+    pub fn reset_a2a_field(&self, deck: usize, field: A2aField) {
+        self.patch_a2a(deck, field.reset_patch());
+    }
+
+    /// Re-send the authored operating-point params matching a fresh worker's
+    /// `model` on `ready`: `set_a2a_params` for an MRT3 worker, `set_generation`
+    /// for an MRT2 worker.
+    pub fn reassert_for_model(&self, deck: usize, model: Option<&str>) {
+        if deck >= DECK_COUNT {
+            return;
+        }
+        let is_a2a = model
+            .map(models::is_a2a_model)
+            .unwrap_or_else(|| self.deck_is_a2a(deck));
+        let decks = self.lock();
+        if is_a2a {
+            self.send_control(deck, &a2a_wire(decks[deck].a2a_params));
+        } else {
+            self.send_control(deck, &generation_wire(decks[deck].generation_params));
+        }
     }
 
     /// Seed the authored generation params from persisted settings at boot
-    /// (issue #84): records the value in the DeckState `reassert_generation`
+    /// (issue #84): records the value in the DeckState `reassert_for_model`
     /// reads, but does NOT send (no worker exists yet — the first `ready`
     /// re-send delivers it) and does NOT mirror the store (the boot hydration
     /// seeds the store directly, before the persistence watcher, so this can't
@@ -670,6 +765,14 @@ impl NoteSteering {
             return;
         }
         self.lock()[deck].generation_params = generation.clamped();
+    }
+
+    /// Seed the authored MRT3 accompaniment params from persisted settings at boot.
+    pub fn hydrate_a2a(&self, deck: usize, a2a: A2aSnap) {
+        if deck >= DECK_COUNT {
+            return;
+        }
+        self.lock()[deck].a2a_params = a2a.clamped();
     }
 
     /// A stream discontinuity (play / stop / worker death): the worker resets
@@ -1111,5 +1214,31 @@ mod tests {
             let baseline = generation_wire(GenerationSnap::default());
             serde_json::from_str::<serde_json::Value>(&baseline).unwrap()
         });
+    }
+
+    #[test]
+    fn a2a_wire_carries_role_sampling_and_three_cfg_scales() {
+        let wire = a2a_wire(A2aSnap {
+            follow: true,
+            following_live: false,
+            role: Some(crate::store::A2aRoleSnap::BassDrums),
+            temperature: 1.0,
+            top_k: 30,
+            cfg_musiccoca: 1.5,
+            cfg_audio: 0.5,
+            cfg_role: 3.5,
+        });
+        let parsed = serde_json::from_str::<serde_json::Value>(&wire).unwrap();
+        assert_eq!(parsed["type"], "set_a2a_params");
+        assert_eq!(parsed["role"].as_str(), Some("bass+drums"));
+        assert_eq!(parsed["temperature"].as_f64(), Some(1.0));
+        assert_eq!(parsed["top_k"].as_i64(), Some(30));
+        assert_eq!(parsed["cfg_musiccoca"].as_f64(), Some(1.5));
+        assert_eq!(parsed["cfg_audio"].as_f64(), Some(0.5));
+        assert_eq!(parsed["cfg_role"].as_f64(), Some(3.5));
+
+        let auto_wire = a2a_wire(A2aSnap::default());
+        let auto_parsed = serde_json::from_str::<serde_json::Value>(&auto_wire).unwrap();
+        assert!(auto_parsed["role"].is_null());
     }
 }

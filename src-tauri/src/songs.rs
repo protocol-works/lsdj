@@ -406,6 +406,24 @@ impl SongLibrary {
         looms::delete(&self.dir, id)
     }
 
+    /// Persist a stem or A2A layer WAV into `generated_songs/plies/` (hidden from
+    /// the top-level Songs tab scan) and return its plain scoped filename.
+    pub fn save_ply(&self, stem_hint: &str, wav: &[u8]) -> Result<String, String> {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        looms::save_ply(&self.dir, stem_hint, wav)
+    }
+
+    /// Read one ply WAV from `generated_songs/plies/`, scoped to a plain filename.
+    pub fn read_ply(&self, name: &str) -> Result<Vec<u8>, String> {
+        looms::read_ply(&self.dir, name)
+    }
+
+    /// Move one ply WAV in `generated_songs/plies/` to the OS Trash.
+    pub fn delete_ply(&self, name: &str) -> Result<(), String> {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        looms::delete_ply(&self.dir, name)
+    }
+
     /// The audio files in the songs folder, created first so a fresh install lists
     /// cleanly.
     fn disk(&self) -> Result<Vec<String>, String> {

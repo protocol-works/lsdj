@@ -11,14 +11,45 @@ import type { TrackLoop } from './track'
 
 export type DeckId = 'a' | 'b'
 
+/** Sticky DJ stem-kill buses (`Drums | Bass | Other | Vocals`). */
+export type StemBusId = 'drums' | 'bass' | 'other' | 'vocals'
+
+/** One stem/layer ply specification for `load_track_stack` / `queue_track_stack`. */
+export type PlyLoadSpec = {
+  source: { kind: 'folder'; dir: string; name: string } | { kind: 'song'; name: string } | { kind: 'ply'; name: string }
+  bus?: StemBusId | null
+  gain?: number
+  muted?: boolean
+  rateRatio?: number
+}
+
+/** Non-destructive chop/slice step in seconds (`sourceStartSeconds: null` = gated rest). */
+export type SliceStepDto = {
+  sourceStartSeconds: number | null
+  lenSeconds: number
+}
+
+/** Non-destructive chop/slice schedule (`targetPly` omitted/null = stack-wide). */
+export type SliceScheduleDto = {
+  targetPly?: number | null
+  windowStartSeconds: number
+  steps: SliceStepDto[]
+}
+
 /** Where a deck track loads from (ADR-0030): a scoped reference the shell
  * resolves, reads, decodes, and analyses — decoded PCM never crosses the IPC
- * boundary. The in-memory compose take is the one bytes case (a WAV container
- * that may not be on disk yet). */
+ * boundary. `stack` loads or queues 1..8 stacked stem/layer plies on one deck. */
 export type TrackSource =
   | { kind: 'folder'; dir: string; name: string }
   | { kind: 'song'; name: string }
+  | { kind: 'ply'; name: string }
   | { kind: 'bytes'; wav: ArrayBuffer }
+  | {
+      kind: 'stack'
+      plies: PlyLoadSpec[]
+      preserveTransport?: boolean
+      slices?: SliceScheduleDto | null
+    }
 
 /** The offline beatgrid verdict (M20, ADR-0014) — computed shell-side at load
  * (ADR-0030): tempo plus where beat 0 falls, in seconds from the track start.

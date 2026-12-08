@@ -29,17 +29,23 @@ migrate-models:
     new="$HOME/Library/Application Support/LSDJ"
     legacy_brand="$HOME/Library/Application Support/LSDJai"
     mkdir -p "$new"
-    for item in magenta-rt-v2 stable-audio-3 sa3-loras; do
+    for item in magenta-rt-v3 magenta-rt-v2 stable-audio-3 sa3-loras; do
       if [ -d "$legacy_brand/$item" ] && [ ! -e "$new/$item" ]; then
         echo "moving $item from the previous app name → $new/"
         mv "$legacy_brand/$item" "$new/$item"
       fi
     done
-    if [ -d "$old/magenta-rt-v2" ] && [ ! -e "$new/magenta-rt-v2" ]; then
-      echo "moving magenta-rt-v2 → $new/"
-      mv "$old/magenta-rt-v2" "$new/magenta-rt-v2"
+    for item in magenta-rt-v3 magenta-rt-v2; do
+      if [ -d "$old/$item" ] && [ ! -e "$new/$item" ]; then
+        echo "moving $item → $new/"
+        mv "$old/$item" "$new/$item"
+      fi
+    done
+    if [ -d "$new/magenta-rt-v2" ] && [ ! -e "$new/magenta-rt-v3" ]; then
+      echo "upgrading magenta-rt-v2 → $new/magenta-rt-v3"
+      mv "$new/magenta-rt-v2" "$new/magenta-rt-v3"
     else
-      echo "skip magenta-rt-v2 (source missing or destination exists)"
+      echo "skip magenta-rt-v3 migration (already present or no v2 install)"
     fi
     if [ -e "$new/stable-audio-3" ]; then
       echo "skip stable-audio-3 (destination exists)"

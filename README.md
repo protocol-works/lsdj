@@ -17,8 +17,10 @@
 Two locally-running model decks, steered by text prompts and mixed like vinyl:
 three-band EQ, one-knob Color FX, a crossfader, headphone cue, and full
 Pioneer DDJ-FLX4 control. The live decks run on
-[Magenta RealTime 2](https://github.com/magenta/magenta-realtime); generated
-pads and finished tracks come from Stable Audio 3. See
+[Magenta RealTime 2 & 3](https://github.com/magenta/magenta-realtime) (`mrt2_small`
+and `mrt2_base` with MIDI/drum steering, or `mrt3_base` for live cross-deck
+audio-to-audio accompaniment); generated pads and finished tracks come from
+Stable Audio 3. See
 [`docs/ROADMAP.md`](docs/ROADMAP.md) for how it got here and
 [`docs/adr/`](docs/adr/) for the architecture decisions.
 
@@ -44,9 +46,10 @@ just setup   # backend deps, frontend deps + build (no model weights)
 
 **Models install in the app**, not the terminal. Launch with `just tauri-dev`,
 open the settings drawer, and install what you need from the model manager — both
-families download with live progress. Magenta deck models (`mrt2_small` and the
-heavier, higher-quality `mrt2_base`, selectable per deck — the app warns when the
-combined selection looks tight for your RAM) and Stable Audio 3 (generated pads
+families download with live progress. Magenta deck models (`mrt2_small`, the
+larger `mrt2_base`, and `mrt3_base` for live cross-deck accompaniment, selectable
+per deck — the app warns when the combined selection looks tight for your RAM) and
+Stable Audio 3 (generated pads
 and tracks) land in the app-owned `~/Library/Application Support/LSDJ`
 (`MAGENTA_HOME` / `SA3_MLX_HOME` override the locations). `just migrate-models`
 relocates an existing install—including one under the previous app name—into

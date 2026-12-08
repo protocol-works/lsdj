@@ -52,8 +52,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::telemetry::Telemetry;
 use crate::{
-    DeckHandle, Engine, EqBand, FxKind, LoopSlotStatus, TrackStatus, CHANNELS, DECK_COUNT,
-    LOOP_SLOT_COUNT, SAMPLE_RATE,
+    DeckHandle, Engine, EqBand, FxKind, LoopSlotStatus, PlySpec, SliceStep, TrackStatus,
+    A2A_TAP_RING_FRAMES, CHANNELS, DECK_COUNT, LOOP_SLOT_COUNT, SAMPLE_RATE, STEM_BUS_COUNT,
 };
 
 /// Output ring capacity in frames. Sized to a generous ~0.5 s so a slow device
@@ -341,9 +341,12 @@ enum Command {
     /// any current preview. Fire-and-forget like `LoadTrack` — the `Vec` is built
     /// off the render thread and the only verdict is "started".
     AuditionPlay(Vec<f32>),
+    AuditionPlayStack(Vec<PlySpec>),
     /// Stop the cue preview (ADR-0027).
     AuditionStop,
     LoadTrack(usize, Vec<f32>),
+    /// Deck, stacked plies, and `preserve_transport`.
+    LoadTrackStack(usize, Vec<PlySpec>, bool),
     UnloadTrack(usize),
     PlayTrack(usize),
     PauseTrack(usize),
@@ -355,6 +358,19 @@ enum Command {
     /// Deck, the decoded clip (built off the render thread like `LoadTrack`'s),
     /// the clip frame to enter at, and the current track's frame to swap at.
     QueueTrack(usize, Vec<f32>, f64, u64),
+    /// Deck, stacked plies, start_frame, switch_at, optional incoming slices.
+    #[allow(clippy::type_complexity)]
+    QueueTrackStack(
+        usize,
+        Vec<PlySpec>,
+        f64,
+        u64,
+        Option<(Option<usize>, u64, Vec<SliceStep>)>,
+    ),
+    SetPlyMix(usize, usize, f32, bool),
+    SetStemKills(usize, [bool; STEM_BUS_COUNT]),
+    SetTrackSlices(usize, Option<usize>, u64, Vec<SliceStep>),
+    ClearTrackSlices(usize),
     ClearQueuedTrack(usize),
     CaptureLoop(usize, usize, f64),
     /// Play a loop slot; the `bool` is `layer` — replace the live stream (a freeze)
@@ -396,6 +412,13 @@ enum Command {
     SwapMasterRing(Producer<f32>),
     /// Switch the CUE output device: the cue counterpart of [`SwapMasterRing`].
     SwapCueRing(Producer<f32>),
+    /// Flush any queued samples in a deck's live ring (model switch cleanup).
+    FlushDeckRing(usize),
+    /// Start tapping the opposite deck's pre-EQ/FX audio into `Producer` for
+    /// MRT3 cross-deck A2A accompaniment on `deck`, arming the 320 ms sync offset.
+    StartA2aFollow(usize, Producer<f32>),
+    /// Stop MRT3 cross-deck A2A accompaniment on `deck`, closing its tap ring.
+    StopA2aFollow(usize),
 }
 
 /// A point-in-time copy of the per-deck state the IPC thread reads back: track
@@ -506,6 +529,52 @@ impl OutputConsumer {
                 telemetry: Arc::new(Telemetry::new()),
             },
         )
+    }
+}
+
+/// Producer half of a cross-deck A2A tap ring, built off the render thread via
+/// [`Host::new_a2a_tap`] and handed to the engine via [`Host::start_a2a_follow`].
+pub struct A2aTapProducer(Producer<f32>);
+
+/// Consumer half of a cross-deck A2A tap ring, drained by a non-RT sidecar
+/// forwarder thread in 40 ms (`A2A_STEP_FRAMES`) chunks.
+pub struct A2aTapConsumer {
+    consumer: Consumer<f32>,
+}
+
+/// Outcome of draining one fixed-size chunk from [`A2aTapConsumer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum A2aTapRead {
+    /// `out` was completely filled with the requested sample count.
+    Filled,
+    /// Fewer than `out.len()` samples are buffered so far; producer is still open.
+    Pending,
+    /// The engine dropped the matching producer and fewer than `out.len()` samples remain.
+    Closed,
+}
+
+impl A2aTapConsumer {
+    /// Drain an exact `out.len()` chunk of interleaved-stereo f32 samples when
+    /// available.
+    pub fn try_read_exact(&mut self, out: &mut [f32]) -> A2aTapRead {
+        let want = out.len();
+        if self.consumer.slots() < want {
+            if self.consumer.is_abandoned() {
+                return A2aTapRead::Closed;
+            }
+            return A2aTapRead::Pending;
+        }
+        match self.consumer.read_chunk(want) {
+            Ok(chunk) => {
+                let (a, b) = chunk.as_slices();
+                out[..a.len()].copy_from_slice(a);
+                out[a.len()..a.len() + b.len()].copy_from_slice(b);
+                let n = a.len() + b.len();
+                chunk.commit(n);
+                A2aTapRead::Filled
+            }
+            Err(_) => A2aTapRead::Pending,
+        }
     }
 }
 
@@ -719,6 +788,27 @@ impl Host {
         self.send(Command::SetDeckPlaying(deck, playing));
     }
 
+    /// Flush queued samples in `deck`'s live ring (e.g. across a model switch).
+    pub fn flush_deck_ring(&self, deck: usize) {
+        self.send(Command::FlushDeckRing(deck));
+    }
+
+    /// Allocate a fresh cross-deck A2A tap ring off the render thread.
+    pub fn new_a2a_tap(&self) -> (A2aTapProducer, A2aTapConsumer) {
+        let (tx, rx) = RingBuffer::<f32>::new(A2A_TAP_RING_FRAMES * CHANNELS as usize);
+        (A2aTapProducer(tx), A2aTapConsumer { consumer: rx })
+    }
+
+    /// Engage MRT3 cross-deck A2A accompaniment on `deck`, tapping `1 - deck`.
+    pub fn start_a2a_follow(&self, deck: usize, tap: A2aTapProducer) -> bool {
+        self.send(Command::StartA2aFollow(deck, tap.0))
+    }
+
+    /// Disengage MRT3 cross-deck A2A accompaniment on `deck`.
+    pub fn stop_a2a_follow(&self, deck: usize) {
+        self.send(Command::StopA2aFollow(deck));
+    }
+
     pub fn set_cue(&self, deck: usize, on: bool) {
         self.send(Command::SetCue(deck, on));
     }
@@ -734,6 +824,11 @@ impl Host {
         self.send(Command::AuditionPlay(samples));
     }
 
+    /// Preview a multi-ply stem stack into the headphone/cue feed (ADR-0027).
+    pub fn audition_play_stack(&self, plies: Vec<PlySpec>) {
+        self.send(Command::AuditionPlayStack(plies));
+    }
+
     /// Stop the headphone preview (ADR-0027).
     pub fn audition_stop(&self) {
         self.send(Command::AuditionStop);
@@ -744,6 +839,13 @@ impl Host {
     /// installs it and drops the previously-loaded buffer there, off the callback.
     pub fn load_track(&self, deck: usize, samples: Vec<f32>) {
         self.send(Command::LoadTrack(deck, samples));
+    }
+
+    /// Load a multi-ply stem/layer stack onto a deck (optionally preserving
+    /// transport when `preserve_transport` is `true` and the deck is already in
+    /// Playback).
+    pub fn load_track_stack(&self, deck: usize, plies: Vec<PlySpec>, preserve_transport: bool) {
+        self.send(Command::LoadTrackStack(deck, plies, preserve_transport));
     }
 
     pub fn unload_track(&self, deck: usize) {
@@ -784,6 +886,57 @@ impl Host {
     /// thread after the block that swaps.
     pub fn queue_track(&self, deck: usize, samples: Vec<f32>, start_frame: f64, switch_at: u64) {
         self.send(Command::QueueTrack(deck, samples, start_frame, switch_at));
+    }
+
+    /// Queue a multi-ply stem stack to take over at `switch_at` (frames of the
+    /// current track), entering at `start_frame`, with an optional incoming slice
+    /// schedule `(target_ply, window_start_frame, steps)`.
+    pub fn queue_track_stack(
+        &self,
+        deck: usize,
+        plies: Vec<PlySpec>,
+        start_frame: f64,
+        switch_at: u64,
+        incoming_slices: Option<(Option<usize>, u64, Vec<SliceStep>)>,
+    ) {
+        self.send(Command::QueueTrackStack(
+            deck,
+            plies,
+            start_frame,
+            switch_at,
+            incoming_slices,
+        ));
+    }
+
+    /// Adjust one ply's linear gain and mute state live on a Playback deck.
+    pub fn set_ply_mix(&self, deck: usize, ply_index: usize, gain: f32, muted: bool) {
+        self.send(Command::SetPlyMix(deck, ply_index, gain, muted));
+    }
+
+    /// Set a deck's sticky DJ stem kills (`[drums, bass, other, vocals]`).
+    pub fn set_stem_kills(&self, deck: usize, kills: [bool; STEM_BUS_COUNT]) {
+        self.send(Command::SetStemKills(deck, kills));
+    }
+
+    /// Install a non-destructive chop/slice grid on a Playback deck.
+    pub fn set_track_slices(
+        &self,
+        deck: usize,
+        target_ply: Option<usize>,
+        window_start_frame: u64,
+        steps: Vec<SliceStep>,
+    ) {
+        self.send(Command::SetTrackSlices(
+            deck,
+            target_ply,
+            window_start_frame,
+            steps,
+        ));
+    }
+
+    /// Clear any active chop/slice grid on a Playback deck.
+    pub fn clear_track_slices(&self, deck: usize) {
+        self.send(Command::ClearTrackSlices(deck));
     }
 
     pub fn clear_queued_track(&self, deck: usize) {
@@ -1054,8 +1207,12 @@ impl RenderLoop {
             Command::SetCue(d, on) => self.engine.set_cue(d, on),
             Command::SetCueMix(p) => self.engine.set_cue_mix(p),
             Command::AuditionPlay(samples) => self.engine.audition_play(samples),
+            Command::AuditionPlayStack(plies) => self.engine.audition_play_stack(plies),
             Command::AuditionStop => self.engine.audition_stop(),
             Command::LoadTrack(d, samples) => self.engine.load_track(d, samples),
+            Command::LoadTrackStack(d, plies, preserve) => {
+                self.engine.load_track_stack(d, plies, preserve)
+            }
             Command::UnloadTrack(d) => self.engine.unload_track(d),
             Command::PlayTrack(d) => self.engine.play_track(d),
             Command::PauseTrack(d) => self.engine.pause_track(d),
@@ -1067,6 +1224,21 @@ impl RenderLoop {
             Command::QueueTrack(d, samples, start, switch_at) => {
                 self.engine.queue_track(d, samples, start, switch_at)
             }
+            Command::QueueTrackStack(d, plies, start, switch_at, slices) => {
+                let slice_ref = slices
+                    .as_ref()
+                    .map(|(target, win_start, steps)| (*target, *win_start, steps.as_slice()));
+                self.engine
+                    .queue_track_stack(d, plies, start, switch_at, slice_ref);
+            }
+            Command::SetPlyMix(d, ply, gain, muted) => {
+                self.engine.set_ply_mix(d, ply, gain, muted)
+            }
+            Command::SetStemKills(d, kills) => self.engine.set_stem_kills(d, kills),
+            Command::SetTrackSlices(d, target, win_start, steps) => {
+                self.engine.set_track_slices(d, target, win_start, &steps)
+            }
+            Command::ClearTrackSlices(d) => self.engine.clear_track_slices(d),
             Command::ClearQueuedTrack(d) => self.engine.clear_queued_track(d),
             Command::CaptureLoop(d, slot, secs) => {
                 self.engine.capture_loop(d, slot, secs);
@@ -1111,6 +1283,9 @@ impl RenderLoop {
                 // so a cue-device change never disturbs the master stream.
                 self.cue_output = cue;
             }
+            Command::FlushDeckRing(d) => self.engine.flush_deck_ring(d),
+            Command::StartA2aFollow(d, tap) => self.engine.start_a2a_follow(d, tap),
+            Command::StopA2aFollow(d) => self.engine.stop_a2a_follow(d),
         }
     }
 

@@ -45,9 +45,9 @@ Deck 0 = A, deck 1 = B. Each deck is in one of two modes (`get_state`
 
 - **realtime** — a Magenta RT model streams endlessly, steered by the style
   pad (`set_style`, `set_style_cursor`, `set_prompt`), held notes
-  (`set_notes`), drum conditioning (`set_drums`), live generation
-  (`set_generation`: temperature, top_k, prompt and note adherence, as the
-  performance drawer's sliders), and `set_model`. Bring it
+  (`set_notes`, MRT2), drum conditioning (`set_drums`, MRT2), live generation
+  (`set_generation` on MRT2; `set_a2a` on `mrt3_base` for cross-deck follow,
+  stem `role`, and prompt/input/role adherence), and `set_model`. Bring it
   to the master with `set_on_air` (off-air = prep: it keeps generating,
   audible only in the headphone cue). Steering changes are heard once the
   buffered audio drains (a few seconds); note steering resets on

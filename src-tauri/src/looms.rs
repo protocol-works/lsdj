@@ -24,6 +24,11 @@ use crate::library;
 /// and keys on audio extensions, so writes here never emit.
 pub const LOOMS_DIR: &str = "looms";
 
+/// The separated-stems and A2A layer-plies folder inside the songs folder. Kept in
+/// a sibling subfolder so separated stems and ply takes stay hidden from the
+/// top-level Songs library while holding the same `library::read_scoped` boundary.
+pub const PLIES_DIR: &str = "plies";
+
 const EXTENSION: &str = "json";
 
 /// The largest loom document read or written. A loom is a small graph over song
@@ -170,6 +175,45 @@ pub fn audition_frames(
     Ok((first, last))
 }
 
+fn plies_dir(songs_dir: &Path) -> PathBuf {
+    songs_dir.join(PLIES_DIR)
+}
+
+/// Write a stem or A2A ply WAV atomically into `generated_songs/plies/` under a
+/// non-clobbering filename derived from `stem_hint`, returning the plain filename.
+pub fn save_ply(songs_dir: &Path, stem_hint: &str, wav: &[u8]) -> Result<String, String> {
+    if wav.is_empty() {
+        return Err("ply audio is empty".to_string());
+    }
+    let dir = plies_dir(songs_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create plies folder: {e}"))?;
+    let stem = library::safe_stem(stem_hint, "ply");
+    let (mut file, path) = library::create_unique_wav(&dir, &stem)?;
+    use std::io::Write;
+    if let Err(e) = file.write_all(wav).and_then(|()| file.flush()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("cannot write ply: {e}"));
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .ok_or_else(|| "written ply has no filename".to_string())
+}
+
+/// Read one ply WAV scoped to `generated_songs/plies/` (`name` is a plain filename).
+pub fn read_ply(songs_dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+    library::read_scoped(&plies_dir(songs_dir), name, library::MAX_AUDIO_BYTES)
+}
+
+/// Move one ply WAV in `generated_songs/plies/` to the OS Trash.
+pub fn delete_ply(songs_dir: &Path, name: &str) -> Result<(), String> {
+    let target = library::scoped_path(&plies_dir(songs_dir), name)?;
+    if !library::is_audio_file(&target) {
+        return Err(format!("{name} is not a ply audio file"));
+    }
+    trash::delete(&target).map_err(|e| format!("cannot move ply to Trash: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +331,18 @@ mod tests {
         assert!(delete(&dir, ID).unwrap_err().contains("no loom"));
         assert!(read(&dir, ID).is_err());
         assert!(delete(&dir, "../registry").is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_and_read_ply_are_scoped_to_plies_subfolder() {
+        let dir = temp_songs_dir("plies");
+        let name1 = save_ply(&dir, "Warm Up - Drums", b"RIFFfakewav1").unwrap();
+        let name2 = save_ply(&dir, "Warm Up - Drums", b"RIFFfakewav2").unwrap();
+        assert_ne!(name1, name2, "duplicate stem hints mint non-clobbering filenames");
+        assert_eq!(read_ply(&dir, &name1).unwrap(), b"RIFFfakewav1");
+        assert!(read_ply(&dir, "../registry.json").is_err());
+        assert!(save_ply(&dir, "Empty", b"").is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -147,6 +147,106 @@
   pointer-events: auto;
 }
 
+/* ---- parallel timeline lanes & seam join dots ---- */
+
+.loom__lane {
+  position: absolute;
+  left: var(--space-3);
+  z-index: 4;
+  width: 170px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-m);
+  background: var(--color-glass);
+  backdrop-filter: blur(10px);
+}
+
+.loom__lane--drop {
+  border-color: var(--color-cue);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--color-cue) 35%, transparent);
+}
+
+.loom__lane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.loom__lane-head .ui-button {
+  min-width: 0;
+  height: auto;
+  padding: var(--space-1);
+  border: 0;
+  background: transparent;
+  font: 600 var(--text-s) var(--font-ui);
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.loom__lane-head .ui-field__label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+
+.loom__lane-bpm {
+  flex: none;
+  font: var(--text-xs) var(--font-mono);
+  color: var(--color-text-muted);
+}
+
+.loom__lane-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.loom__lane-actions .ui-button {
+  height: 22px;
+  padding: 0 var(--space-2);
+  font: var(--text-xs) var(--font-mono);
+  text-transform: none;
+}
+
+.loom__seam-dot {
+  position: absolute;
+  z-index: 6;
+  transform: translate(-50%, -50%);
+}
+
+.loom__seam-dot .ui-button {
+  min-width: 18px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-surface);
+  font: var(--text-xs) var(--font-mono);
+  color: var(--color-text-muted);
+  opacity: 0.55;
+  transition: opacity 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.loom__seam-dot .ui-button:hover {
+  opacity: 1;
+  border-color: var(--color-cue);
+  color: var(--color-cue);
+}
+
 /* ---- shuttles ---- */
 
 /* Each deck's playhead in the loom: trail, head, countdown tag and the loop
@@ -306,5 +406,94 @@
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
+}
+
+.loom-weave__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.loom-weave__header .ui-segmented-field__label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+
+.loom-weave__single-prompt {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+}
+
+.loom-weave__single-prompt .ui-field {
+  flex: 1;
+}
+
+.loom-weave__stack,
+.loom-weave__layer-controls {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.loom-weave__chip {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--color-surface-inset) 65%, transparent);
+}
+
+.loom-weave__chip-top {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+}
+
+.loom-weave__chip-top .ui-field,
+.loom-weave__audio-chip {
+  flex: 1;
+}
+
+.loom-weave__audio-chip {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-s);
+  font: var(--text-s) var(--font-mono);
+  color: var(--color-cue);
+}
+
+.loom-weave__chip-sliders {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: var(--space-2);
+}
+
+.loom-weave__stack-foot,
+.loom-weave__refs-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.loom-weave__refs {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.loom-weave__refs-label {
+  font: var(--silkscreen);
+  letter-spacing: var(--silkscreen-spacing);
+  text-transform: uppercase;
+  color: var(--color-text-muted);
 }
 

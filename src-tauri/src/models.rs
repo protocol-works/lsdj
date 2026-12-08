@@ -29,7 +29,17 @@ use tauri::{AppHandle, Emitter};
 /// The official models the manager offers to download (mirrors
 /// `engine.KNOWN_MODELS`). This is the installable catalog, NOT a discovery gate:
 /// `discover_installed` finds any model folder, but only these can be downloaded.
-pub const INSTALLABLE_MODELS: &[&str] = &["mrt2_small", "mrt2_base"];
+pub const INSTALLABLE_MODELS: &[&str] = &["mrt2_small", "mrt2_base", "mrt3_base"];
+
+/// Pure-MLX stem separation presets offered in the model manager (mirrors
+/// `stems.INSTALLABLE_STEM_MODELS`).
+pub const INSTALLABLE_STEM_MODELS: &[&str] =
+    &["htdemucs", "htdemucs_ft", "htdemucs_6s", "mel_roformer"];
+
+/// Whether `model` uses the MRT3 audio-to-audio system rather than MRT2.
+pub fn is_a2a_model(model: &str) -> bool {
+    model == "mrt3_base" || model.starts_with("mrt3")
+}
 
 // Canonical SA3 readiness states — the exact identifiers `sa3.readiness` uses.
 const SA3_MISSING: &str = "missing";
@@ -53,14 +63,14 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// The `magenta-rt-v2` data root: `(MAGENTA_HOME or ~/Documents/Magenta)/
-/// magenta-rt-v2`. The `magenta-rt-v2` segment is ALWAYS appended, even when
-/// `MAGENTA_HOME` is set — matching `paths.magenta_home()`.
+/// The `magenta-rt-v3` data root: `(MAGENTA_HOME or ~/Documents/Magenta)/
+/// magenta-rt-v3`. The `magenta-rt-v3` segment is ALWAYS appended, even when
+/// `MAGENTA_HOME` is set — matching `magenta_rt.paths.magenta_home()` in 3.0+.
 fn magenta_home() -> PathBuf {
     let base = std::env::var_os("MAGENTA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join("Documents").join("Magenta"));
-    base.join("magenta-rt-v2")
+    base.join("magenta-rt-v3")
 }
 
 /// The Magenta models dir (`paths.models_dir()`).
@@ -83,6 +93,17 @@ pub(crate) fn app_support_base() -> PathBuf {
 /// Magenta weights).
 fn sa3_app_home() -> PathBuf {
     app_support_base().join("stable-audio-3")
+}
+
+/// The app-owned root for pure-MLX stem separation weights (`$STEMS_HOME` or
+/// `~/Library/Application Support/LSDJ/stems`, mirroring `stems.stems_dir`).
+pub fn stems_dir() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("STEMS_HOME") {
+        if !override_dir.is_empty() {
+            return PathBuf::from(override_dir);
+        }
+    }
+    app_support_base().join("stems")
 }
 
 /// Decide the one-time migration: `Some((from, to))` when a prior install lives
@@ -136,9 +157,21 @@ pub fn ensure_magenta_home() {
         .join("Library")
         .join("Application Support")
         .join("LSDJai");
-    let branded_magenta = migrate_legacy_dir(
+    // Migrate from the previous app brand (either v3 or v2), then upgrade any
+    // in-place `magenta-rt-v2` install to `magenta-rt-v3` so existing MRT2
+    // weights stay available after the `magenta-rt 3.0` path bump without
+    // re-downloading.
+    let _ = migrate_legacy_dir(
+        &base.join("magenta-rt-v3"),
+        &legacy_base.join("magenta-rt-v3"),
+    );
+    let branded_v2 = migrate_legacy_dir(
         &base.join("magenta-rt-v2"),
         &legacy_base.join("magenta-rt-v2"),
+    );
+    let branded_magenta = migrate_legacy_dir(
+        &base.join("magenta-rt-v3"),
+        &base.join("magenta-rt-v2"),
     );
     let branded_sa3 = migrate_legacy_dir(
         &base.join("stable-audio-3"),
@@ -152,30 +185,73 @@ pub fn ensure_magenta_home() {
         std::env::set_var("SA3_LORAS_HOME", branded_loras);
     }
     if std::env::var_os("MAGENTA_HOME").is_some() {
+        // Even under a custom MAGENTA_HOME, upgrade a sibling `magenta-rt-v2`
+        // folder to `magenta-rt-v3` if v3 does not exist yet.
+        if let Some(custom) = std::env::var_os("MAGENTA_HOME").map(PathBuf::from) {
+            let _ = migrate_legacy_dir(&custom.join("magenta-rt-v3"), &custom.join("magenta-rt-v2"));
+        }
         return; // respect an explicit override (dev, or a custom location)
     }
-    if branded_magenta.starts_with(&legacy_base) {
+    if branded_v2.starts_with(&legacy_base) || branded_magenta.starts_with(&legacy_base) {
+        let _ = migrate_legacy_dir(
+            &legacy_base.join("magenta-rt-v3"),
+            &legacy_base.join("magenta-rt-v2"),
+        );
         std::env::set_var("MAGENTA_HOME", legacy_base);
         return;
     }
     let old_base = home_dir().join("Documents").join("Magenta");
-    if let Some((from, to)) = migration_move(&base.join("magenta-rt-v2"), &old_base.join("magenta-rt-v2")) {
-        let _ = std::fs::create_dir_all(&base);
-        if std::fs::rename(&from, &to).is_err() {
-            // Cross-volume / perms: keep the existing install rather than strand it.
-            std::env::set_var("MAGENTA_HOME", &old_base);
-            return;
+    for old_sub in ["magenta-rt-v3", "magenta-rt-v2"] {
+        if let Some((from, to)) =
+            migration_move(&base.join("magenta-rt-v3"), &old_base.join(old_sub))
+        {
+            let _ = std::fs::create_dir_all(&base);
+            if std::fs::rename(&from, &to).is_err() {
+                // Cross-volume / perms: keep the existing install rather than strand it.
+                let _ = migrate_legacy_dir(
+                    &old_base.join("magenta-rt-v3"),
+                    &old_base.join("magenta-rt-v2"),
+                );
+                std::env::set_var("MAGENTA_HOME", &old_base);
+                return;
+            }
+            eprintln!("lsdj-app: migrated model weights → {}", to.display());
+            break;
         }
-        eprintln!("lsdj-app: migrated model weights → {}", to.display());
     }
     std::env::set_var("MAGENTA_HOME", &base);
 }
 
-/// Whether the shared resources a model load needs are present — without these
-/// (`mrt models init` fetches them) a model's two files cannot load.
+/// Whether the shared resources an MRT2 model load needs are present — without
+/// these (`mrt models init` fetches them) a model's two files cannot load.
 fn resources_present() -> bool {
-    let resources = magenta_home().join("resources");
+    resources_present_at(&magenta_home())
+}
+
+fn resources_present_at(root: &Path) -> bool {
+    let resources = root.join("resources");
     resources.join("musiccoca").is_dir() && resources.join("spectrostream").is_dir()
+}
+
+/// Whether the additional streaming resources an MRT3 / A2A load needs are
+/// present (`mrt models init --a2a` adds `spectrostream_encoder_step.mlxfn` +
+/// state and `musiccoca/mapper.tflite` on top of the base MRT2 resource tree).
+fn a2a_resources_present() -> bool {
+    a2a_resources_present_at(&magenta_home())
+}
+
+fn a2a_resources_present_at(root: &Path) -> bool {
+    let resources = root.join("resources");
+    resources_present_at(root)
+        && resources.join("musiccoca").join("mapper.tflite").is_file()
+        && resources
+            .join("spectrostream")
+            .join("spectrostream_encoder_step.mlxfn")
+            .is_file()
+        && resources
+            .join("spectrostream")
+            .join("spectrostream_encoder_step_state.safetensors")
+            .is_file()
 }
 
 /// SA3 checkout roots to probe, in order (mirrors `sa3._checkout_candidates`).
@@ -408,9 +484,56 @@ pub struct ActiveInstall {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InstalledStemModel {
+    name: String,
+    size_bytes: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StemsStatus {
+    models_dir: String,
+    installable: Vec<&'static str>,
+    installed: Vec<InstalledStemModel>,
+}
+
+fn discover_installed_stems(root: &Path) -> Vec<InstalledStemModel> {
+    let mut out = Vec::new();
+    let ddir = root.join("demucs");
+    for &id in &["htdemucs", "htdemucs_ft", "htdemucs_6s"] {
+        let st = ddir.join(format!("{id}.safetensors"));
+        let cfg = ddir.join(format!("{id}_config.json"));
+        if st.is_file() && cfg.is_file() {
+            let size = std::fs::metadata(&st).map_or(0, |m| m.len())
+                + std::fs::metadata(&cfg).map_or(0, |m| m.len());
+            out.push(InstalledStemModel {
+                name: id.to_string(),
+                size_bytes: size,
+            });
+        }
+    }
+    let rdir = root
+        .join("roformer")
+        .join("mel-roformer-zfturbo-vocals-v1-mlx");
+    let rst = rdir.join("model.safetensors");
+    let rcfg = rdir.join("config.json");
+    if rst.is_file() && rcfg.is_file() {
+        let size = std::fs::metadata(&rst).map_or(0, |m| m.len())
+            + std::fs::metadata(&rcfg).map_or(0, |m| m.len());
+        out.push(InstalledStemModel {
+            name: "mel_roformer".to_string(),
+            size_bytes: size,
+        });
+    }
+    out
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelStatus {
     magenta: MagentaStatus,
     sa3: Sa3Status,
+    stems: StemsStatus,
     /// The installed SA3 LoRA adapters (issue #66), listed with the models so
     /// the manager drawer and the generate pickers share one snapshot.
     loras: Vec<crate::loras::LoraInfo>,
@@ -420,14 +543,20 @@ pub struct ModelStatus {
 fn status(active: Option<(Family, String)>) -> ModelStatus {
     let models_dir = magenta_models_dir();
     let resources = resources_present();
+    let a2a_resources = a2a_resources_present();
     let installed = discover_installed(&models_dir)
         .into_iter()
         .map(|name| {
             let size_bytes = dir_size(&models_dir.join(&name));
+            let has_needed_resources = if is_a2a_model(&name) {
+                a2a_resources
+            } else {
+                resources
+            };
             InstalledModel {
                 name,
                 size_bytes,
-                needs_resources: !resources,
+                needs_resources: !has_needed_resources,
             }
         })
         .collect();
@@ -437,6 +566,8 @@ fn status(active: Option<(Family, String)>) -> ModelStatus {
     let installed_source = sa3_checkout.as_ref().and_then(|c| read_source_stamp(c));
     let update_available =
         sa3_update_available(installed_source.as_ref(), &pinned, sa3_state != SA3_MISSING);
+    let stems_root = stems_dir();
+    let installed_stems = discover_installed_stems(&stems_root);
     ModelStatus {
         magenta: MagentaStatus {
             models_dir: models_dir.to_string_lossy().into_owned(),
@@ -451,6 +582,11 @@ fn status(active: Option<(Family, String)>) -> ModelStatus {
             installed_source,
             pinned_source: pinned,
             update_available,
+        },
+        stems: StemsStatus {
+            models_dir: stems_root.to_string_lossy().into_owned(),
+            installable: INSTALLABLE_STEM_MODELS.to_vec(),
+            installed: installed_stems,
         },
         loras: crate::loras::discover(&crate::loras::loras_dir()),
         installing: active.map(|(family, name)| ActiveInstall {
@@ -469,6 +605,7 @@ fn status(active: Option<(Family, String)>) -> ModelStatus {
 pub enum Family {
     Magenta,
     Sa3,
+    Stems,
     /// SA3 LoRA adapters (issue #66) — same progress/changed channels, its own
     /// import commands (an adapter needs a source + optional base, not a name).
     Lora,
@@ -593,6 +730,16 @@ impl InstallManager {
             Family::Sa3 => self.start(app, family, String::new(), move |progress, shared| {
                 install_sa3(progress, shared, update)
             }),
+            Family::Stems => {
+                let name = name.ok_or("a stem model name is required")?;
+                if !INSTALLABLE_STEM_MODELS.contains(&name.as_str()) {
+                    return Err(format!("unknown stem model '{name}'"));
+                }
+                let model = name.clone();
+                self.start(app, family, name, move |progress, shared| {
+                    install_stem_model(progress, shared, &model)
+                })
+            }
             Family::Lora => Err("adapters are installed via install_lora".into()),
         }
     }
@@ -791,12 +938,28 @@ pub(crate) type Progress = dyn Fn(&str, Option<String>, Option<String>);
 fn install_magenta(progress: &Progress, shared: &InstallShared, name: &str) -> Result<(), String> {
     progress("download", None, None);
     let mut cmd = crate::sidecar::sidecar_base_command().map_err(|e| e.to_string())?;
-    if !resources_present() {
+    let need_init = if is_a2a_model(name) {
+        !a2a_resources_present()
+    } else {
+        !resources_present()
+    };
+    if need_init {
         // Fetch the shared resources first, in the same child — without them the
-        // downloaded model cannot load.
+        // downloaded model cannot load (MRT3 also needs the streaming step encoder).
         cmd.arg("--init-resources");
     }
     cmd.args(["--download-model", name]);
+    run_download(progress, shared, cmd)
+}
+
+fn install_stem_model(
+    progress: &Progress,
+    shared: &InstallShared,
+    name: &str,
+) -> Result<(), String> {
+    progress("download", None, None);
+    let mut cmd = crate::sidecar::sidecar_base_command().map_err(|e| e.to_string())?;
+    cmd.args(["--download-stem-model", name]);
     run_download(progress, shared, cmd)
 }
 
@@ -973,6 +1136,7 @@ pub fn open_model_folder(app: AppHandle, family: Family) -> Result<(), String> {
     let dir = match family {
         Family::Magenta => magenta_models_dir(),
         Family::Sa3 => sa3_status().1.unwrap_or_else(sa3_app_home),
+        Family::Stems => stems_dir(),
         Family::Lora => crate::loras::loras_dir(),
     };
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create folder: {e}"))?;
@@ -1142,7 +1306,7 @@ while [ $# -gt 0 ]; do
     *) shift ;;
   esac
 done
-dir="$MAGENTA_HOME/magenta-rt-v2/models/$name"
+dir="$MAGENTA_HOME/magenta-rt-v3/models/$name"
 mkdir -p "$dir"
 : > "$dir/$name.mlxfn"
 : > "$dir/${name}_state.safetensors"
@@ -1155,7 +1319,7 @@ printf '{"event":"done"}\n'
     fn install_magenta_runs_the_tooling_and_the_model_appears() {
         let tmp = std::env::temp_dir().join(format!("lsdj-install-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let models = tmp.join("magenta-rt-v2").join("models");
+        let models = tmp.join("magenta-rt-v3").join("models");
         std::fs::create_dir_all(&models).unwrap();
         let stub = tmp.join("stub.sh");
         write_exec(&stub, STUB_SIDECAR);
@@ -1181,6 +1345,34 @@ printf '{"event":"done"}\n'
             file.as_deref() == Some("models/mrt2_small/mrt2_small_state.safetensors")
         }));
         drop(recorded);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a2a_resource_check_distinguishes_mrt2_and_mrt3_requirements() {
+        let tmp = std::env::temp_dir().join(format!("lsdj-a2a-res-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("resources").join("musiccoca")).unwrap();
+        std::fs::create_dir_all(tmp.join("resources").join("spectrostream")).unwrap();
+        // Base MRT2 directory layout is sufficient for mrt2_*, not yet for mrt3_*.
+        assert!(resources_present_at(&tmp));
+        assert!(!a2a_resources_present_at(&tmp));
+
+        touch(&tmp.join("resources").join("musiccoca").join("mapper.tflite"));
+        touch(
+            &tmp.join("resources")
+                .join("spectrostream")
+                .join("spectrostream_encoder_step.mlxfn"),
+        );
+        touch(
+            &tmp.join("resources")
+                .join("spectrostream")
+                .join("spectrostream_encoder_step_state.safetensors"),
+        );
+        assert!(a2a_resources_present_at(&tmp));
+        assert!(is_a2a_model("mrt3_base"));
+        assert!(!is_a2a_model("mrt2_small"));
+        assert!(INSTALLABLE_MODELS.contains(&"mrt3_base"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
