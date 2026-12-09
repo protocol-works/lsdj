@@ -67,17 +67,22 @@ const CFG_MAX = 5
 const CFG_STEP = 0.1
 
 // First-paint fallback for Magenta RealTime 3 (`mrt3_base`) accompaniment
-// controls, matching `store.rs` `DEFAULT_A2A_*` and `backend/lsdj/engine.py`.
+// controls, matching `store.rs` `DEFAULT_A2A_*`, `backend/lsdj/engine.py`, and
+// the upstream `hello_a2a` demo app (`HelloA2aProcessor.h`).
 const A2A_FALLBACK: A2aConfig = {
   follow: true,
   followingLive: false,
-  role: null,
+  role: 'bass+drums+other',
   temperature: 1.0,
   topK: 30,
+  coherence: 1.0,
   cfgMusiccoca: 1.4,
   cfgAudio: 0.6,
   cfgRole: 3.6,
 }
+const A2A_COHERENCE_MIN = 0.8
+const A2A_COHERENCE_MAX = 1
+const A2A_COHERENCE_STEP = 0.01
 const A2A_CFG_STYLE_MIN = 0
 const A2A_CFG_STYLE_MAX = 4
 const A2A_CFG_STYLE_STEP = 0.2
@@ -318,6 +323,23 @@ export function PerformanceDrawer({
               })}
             />
             <p className="deck__perform-hint">{t('deck.perform.a2a.roleAdherenceHint')}</p>
+            <Slider
+              label={t('deck.perform.a2a.coherence', {
+                value: (Math.round(a2a.coherence * 100) / 100).toFixed(2),
+              })}
+              min={A2A_COHERENCE_MIN}
+              max={A2A_COHERENCE_MAX}
+              step={A2A_COHERENCE_STEP}
+              value={Math.round(a2a.coherence * 100) / 100}
+              onChange={(value) => setDeckA2a(deckIndex, { coherence: value })}
+              onReset={() => resetDeckA2a(deckIndex, 'coherence')}
+              resetLabel={t('deck.perform.resetParam', {
+                param: t('deck.perform.names.coherence'),
+              })}
+            />
+            <p className="deck__perform-hint">
+              {t('deck.perform.a2a.coherenceHint', { deck: otherDeckLabel })}
+            </p>
             <div className="deck__perform-divider" />
             <Slider
               label={t('deck.perform.temperature', {

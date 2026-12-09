@@ -339,6 +339,7 @@ mod tests {
                 role: Some(crate::store::A2aRoleSnap::Drums),
                 temperature: 0.9,
                 top_k: 24,
+                coherence: 0.95,
                 cfg_musiccoca: 1.8,
                 cfg_audio: 1.1,
                 cfg_role: 3.2,
@@ -348,6 +349,13 @@ mod tests {
         };
         save_to(&path, &settings);
         assert_eq!(load_from(&path), settings);
+        // Legacy settings lacking `coherence` hydrate to the 1.0 HelloA2A default.
+        std::fs::write(
+            &path,
+            r#"{"deckA2a":[{"follow":true,"role":null,"temperature":1.0,"topK":30,"cfgMusiccoca":1.4,"cfgAudio":0.6,"cfgRole":3.6}]}"#,
+        )
+        .unwrap();
+        assert_eq!(load_from(&path).deck_a2a[0].coherence, 1.0);
         // Corrupt file → defaults, not a crash.
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(load_from(&path), ShellSettings::default());

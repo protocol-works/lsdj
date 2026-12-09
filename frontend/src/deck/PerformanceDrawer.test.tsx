@@ -354,6 +354,7 @@ describe('PerformanceDrawer', () => {
           role: 'drums',
           temperature: 1.0,
           topK: 30,
+          coherence: 1.0,
           cfgMusiccoca: 1.4,
           cfgAudio: 0.6,
           cfgRole: 3.6,
@@ -394,6 +395,15 @@ describe('PerformanceDrawer', () => {
 
     fireEvent.click(screen.getByLabelText('Reset Role adherence to default'))
     expect(resetDeckA2a).toHaveBeenCalledWith(1, 'cfgRole')
+
+    const coherenceSlider = screen.getByLabelText('Coherence — 1.00') as HTMLInputElement
+    expect(coherenceSlider.min).toBe('0.8')
+    expect(coherenceSlider.max).toBe('1')
+    fireEvent.change(coherenceSlider, { target: { value: '0.92' } })
+    expect(setDeckA2a).toHaveBeenCalledWith(1, { coherence: 0.92 })
+
+    fireEvent.click(screen.getByLabelText('Reset Coherence to default'))
+    expect(resetDeckA2a).toHaveBeenCalledWith(1, 'coherence')
 
     // Switching back to mrt2_small restores MIDI steering + No drums.
     vi.mocked(useInterfaceStore).mockReturnValue(storeWith({ model: 'mrt2_small' }))

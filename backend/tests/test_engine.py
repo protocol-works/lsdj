@@ -10,6 +10,9 @@ from lsdj.engine import (
     A2A_CFG_AUDIO,
     A2A_CFG_MUSICCOCA,
     A2A_CFG_ROLE,
+    A2A_DAD_ALPHA,
+    A2A_DEFAULT_ROLE,
+    A2A_STYLE_RVQ_LEVELS,
     A2A_TEMPERATURE,
     A2A_TOP_K,
     CFG_DRUMS,
@@ -94,9 +97,12 @@ def test_constructor_selects_a2a_system_with_mrt3_defaults(monkeypatch):
     monkeypatch.setattr(system, "MagentaRTSystemA2AMlxfn", fake_a2a_system)
     engine = DeckEngine(model="mrt3_base")
     assert engine._is_a2a is True
+    assert engine._role == A2A_DEFAULT_ROLE
+    assert engine._dad_alpha == A2A_DAD_ALPHA
     assert captured["size"] == "mrt3_base"
     assert captured["temperature"] == A2A_TEMPERATURE
     assert captured["top_k"] == A2A_TOP_K
+    assert captured["dad_alpha"] == A2A_DAD_ALPHA
     assert captured["cfg_scales"] == {
         "musiccoca": A2A_CFG_MUSICCOCA,
         "audio": A2A_CFG_AUDIO,
@@ -543,6 +549,7 @@ def make_a2a_engine(embeddings: dict[str, np.ndarray] | None = None):
         temperature=None,
         top_k=None,
         frames=None,
+        style_rvq_levels=6,
         state=None,
     ):
         generate_calls.append(
@@ -554,6 +561,7 @@ def make_a2a_engine(embeddings: dict[str, np.ndarray] | None = None):
                 "temperature": temperature,
                 "top_k": top_k,
                 "frames": frames,
+                "style_rvq_levels": style_rvq_levels,
                 "state": state,
             }
         )
@@ -572,15 +580,18 @@ def make_a2a_engine(embeddings: dict[str, np.ndarray] | None = None):
     engine._is_a2a = True
     engine._embed_cache = {}
     engine._samples = {}
-    engine._system = SimpleNamespace(embed_style=embed_style, generate=generate)
+    engine._system = SimpleNamespace(
+        embed_style=embed_style, generate=generate, dad_alpha=A2A_DAD_ALPHA
+    )
     engine._style = None
     engine._state = None
     engine._notes = None
     engine._drums = None
     engine._drums_cfg = None
-    engine._role = None
+    engine._role = A2A_DEFAULT_ROLE
     engine._temperature = A2A_TEMPERATURE
     engine._top_k = A2A_TOP_K
+    engine._dad_alpha = A2A_DAD_ALPHA
     engine._cfg_musiccoca = A2A_CFG_MUSICCOCA
     engine._cfg_notes = CFG_NOTES
     engine._cfg_audio = A2A_CFG_AUDIO
@@ -604,22 +615,31 @@ def test_a2a_standalone_generate_chunk_masks_input_audio():
         cfg_musiccoca=1.8,
         cfg_audio=0.8,
         cfg_role=3.2,
+        dad_alpha=0.95,
     )
     pcm = engine.generate_chunk()
     assert len(pcm) == 48_000 * 2 * 4
     assert calls[0]["input_audio"] is None
     assert calls[0]["role"] == "bass"
     assert calls[0]["frames"] == FRAMES_PER_CHUNK
+    assert calls[0]["style_rvq_levels"] is None
     assert calls[0]["temperature"] == 0.9
     assert calls[0]["top_k"] == 24
     assert calls[0]["cfg_scales"] == {"musiccoca": 1.8, "audio": 0.8, "role": 3.2}
+    assert engine._system.dad_alpha == 0.95
 
 
-def test_a2a_generate_chunk_maps_drum_suppress_when_role_is_unset():
+def test_a2a_generate_chunk_strips_drums_when_drum_suppress_is_active():
     engine, _, calls = make_a2a_engine()
     engine.set_drums(0)
     engine.generate_chunk()
     assert calls[0]["role"] == "bass+other"
+    engine._role = None
+    engine.generate_chunk()
+    assert calls[1]["role"] == "bass+other"
+    engine._role = "drums"
+    engine.generate_chunk()
+    assert calls[2]["role"] is None
 
 
 def test_a2a_generate_accompaniment_chunk_and_encoder_reset():
@@ -629,6 +649,8 @@ def test_a2a_generate_accompaniment_chunk_and_encoder_reset():
     assert len(out) == 1920 * 2 * 4
     assert calls[0]["input_audio"].sample_rate == 48_000
     assert calls[0]["input_audio"].samples.shape == (1920, 2)
+    assert calls[0]["role"] == A2A_DEFAULT_ROLE
+    assert calls[0]["style_rvq_levels"] == A2A_STYLE_RVQ_LEVELS
 
     # Resetting the encoder for a new tap epoch clears encoder state while
     # preserving model_state continuity.
@@ -661,6 +683,8 @@ def test_a2a_params_and_input_validation():
         engine.set_a2a_params("drums", 1.0, 30, 1.4, 2.5, 3.6)
     with pytest.raises(ValueError, match="cfg_musiccoca"):
         engine.set_a2a_params("drums", 1.0, 30, 4.5, 0.6, 3.6)
+    with pytest.raises(ValueError, match="dad_alpha"):
+        engine.set_a2a_params("drums", 1.0, 30, 1.4, 0.6, 3.6, 0.7)
     with pytest.raises(ValueError, match="whole interleaved"):
         engine.generate_a2a_chunk(b"\x00" * 6)
 

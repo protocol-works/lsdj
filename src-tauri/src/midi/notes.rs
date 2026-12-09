@@ -187,14 +187,15 @@ fn generation_wire(g: GenerationSnap) -> String {
 }
 
 /// The wire message for MRT3 audio-to-audio accompaniment params
-/// (`docs/spike-mrt3.md`): role + sampling + the three A2A guidance scales in
-/// one atomic control frame.
+/// (`docs/spike-mrt3.md`): role + sampling + coherence (`dad_alpha`) + the
+/// three A2A guidance scales in one atomic control frame.
 fn a2a_wire(a2a: A2aSnap) -> String {
     json!({
         "type": "set_a2a_params",
         "role": a2a.role.map(|r| r.as_wire_str()),
         "temperature": a2a.temperature,
         "top_k": a2a.top_k,
+        "dad_alpha": a2a.coherence,
         "cfg_musiccoca": a2a.cfg_musiccoca,
         "cfg_audio": a2a.cfg_audio,
         "cfg_role": a2a.cfg_role,
@@ -1217,13 +1218,14 @@ mod tests {
     }
 
     #[test]
-    fn a2a_wire_carries_role_sampling_and_three_cfg_scales() {
+    fn a2a_wire_carries_role_sampling_coherence_and_three_cfg_scales() {
         let wire = a2a_wire(A2aSnap {
             follow: true,
             following_live: false,
             role: Some(crate::store::A2aRoleSnap::BassDrums),
             temperature: 1.0,
             top_k: 30,
+            coherence: 0.95,
             cfg_musiccoca: 1.5,
             cfg_audio: 0.5,
             cfg_role: 3.5,
@@ -1233,11 +1235,20 @@ mod tests {
         assert_eq!(parsed["role"].as_str(), Some("bass+drums"));
         assert_eq!(parsed["temperature"].as_f64(), Some(1.0));
         assert_eq!(parsed["top_k"].as_i64(), Some(30));
+        assert!((parsed["dad_alpha"].as_f64().unwrap() - 0.95).abs() < 1e-6);
         assert_eq!(parsed["cfg_musiccoca"].as_f64(), Some(1.5));
         assert_eq!(parsed["cfg_audio"].as_f64(), Some(0.5));
         assert_eq!(parsed["cfg_role"].as_f64(), Some(3.5));
 
-        let auto_wire = a2a_wire(A2aSnap::default());
+        let default_wire = a2a_wire(A2aSnap::default());
+        let default_parsed = serde_json::from_str::<serde_json::Value>(&default_wire).unwrap();
+        assert_eq!(default_parsed["role"].as_str(), Some("bass+drums+other"));
+        assert_eq!(default_parsed["dad_alpha"].as_f64(), Some(1.0));
+
+        let auto_wire = a2a_wire(A2aSnap {
+            role: None,
+            ..A2aSnap::default()
+        });
         let auto_parsed = serde_json::from_str::<serde_json::Value>(&auto_wire).unwrap();
         assert!(auto_parsed["role"].is_null());
     }

@@ -466,12 +466,14 @@ struct SetA2aArgs {
     deck: usize,
     /// Follow and accompany the opposite deck when it is audible (`true`), or play standalone (`false`).
     follow: Option<bool>,
-    /// Target accompaniment stem role (`"drums"`, `"bass"`, `"other"`, `"bass+drums"`, `"bass+other"`, `"drums+other"`, `"bass+drums+other"`, or `"auto"`).
+    /// Target accompaniment stem role (`"drums"`, `"bass"`, `"other"`, `"bass+drums"`, `"bass+other"`, `"drums+other"`, `"bass+drums+other"` [default], or `"auto"`).
     role: Option<A2aRoleArg>,
     /// Sampling randomness (0–3; ~1.0 default on MRT3).
     temperature: Option<f32>,
     /// Sampling top-k (1–1024; ~30 default on MRT3).
     top_k: Option<u32>,
+    /// Temporal self-attention coherence (`dad_alpha`, 0.8–1.0; ~1.0 default on MRT3 for full harmonic continuity, lower snaps faster to live input changes).
+    coherence: Option<f32>,
     /// Prompt/style adherence (0–4; ~1.4 default on MRT3).
     prompt_adherence: Option<f32>,
     /// Input-audio adherence to the opposite deck (0–2; ~0.6 default on MRT3).
@@ -1307,8 +1309,9 @@ impl McpHandler {
                        params; omitted fields stay unchanged. `follow` (true/false) taps the \
                        opposite deck when audible (320 ms causal sync) or falls back to standalone; \
                        `role` selects stems ('drums', 'bass', 'other', '+'-combinations, or 'auto'); \
-                       temperature 0–3 (~1.0), top_k 1–1024 (~30), prompt_adherence 0–4 (~1.4), \
-                       input_adherence 0–2 (~0.6), role_adherence 0–4 (~3.6). deck 0 = A, 1 = B."
+                       temperature 0–3 (~1.0), top_k 1–1024 (~30), coherence 0.8–1.0 (~1.0), \
+                       prompt_adherence 0–4 (~1.4), input_adherence 0–2 (~0.6), role_adherence 0–4 (~3.6). \
+                       deck 0 = A, 1 = B."
     )]
     async fn set_a2a(
         &self,
@@ -1318,6 +1321,7 @@ impl McpHandler {
             role,
             temperature,
             top_k,
+            coherence,
             prompt_adherence,
             input_adherence,
             role_adherence,
@@ -1333,6 +1337,7 @@ impl McpHandler {
                 role,
                 temperature,
                 top_k,
+                coherence,
                 cfg_musiccoca: prompt_adherence,
                 cfg_audio: input_adherence,
                 cfg_role: role_adherence,

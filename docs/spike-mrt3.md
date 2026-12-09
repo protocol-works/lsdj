@@ -11,14 +11,14 @@ Upstream references: `MODEL-MRT3.md`, `docs/audio_to_audio.md`,
 | **Inference class (`magenta-rt 3.0.0`)** | `MagentaRTSystemStdMlxfn` (replaces 2.x `MagentaRT2SystemMlxfn`) | `MagentaRTSystemA2AMlxfn` |
 | **Core paradigm** | Streaming **MIDI + Style → Audio** | Full-duplex **Audio-to-Audio (A2A) Live Accompaniment** |
 | **Audio codec & frame rate** | 48 kHz stereo `SpectroStream`, 25 Hz (40 ms / 1 920 frames), 12 output RVQ levels | Same 48 kHz stereo `SpectroStream` decoder (12 output RVQ levels) **plus** causal streaming step encoder (`spectrostream_encoder_step.mlxfn`, 8 input RVQ levels, 1-frame / 40 ms encoder prime delay) |
-| **Conditioning channels** | 12 MusicCoCa RVQ tokens + 128 MIDI pitch slots (`-1, 0, 1, 2, 3`) + 1 binary drum flag (`-1, 0, 1`) | 8 input `SpectroStream` RVQ tokens (`-1` when masked/standalone) + 12 MusicCoCa RVQ tokens (top 6 active by default; text prompts projected via `mapper.tflite` with `use_mapper=True`) + 1 target stem-role token (`bass`, `drums`, `other`, `+`-combinations, or `-1` auto) |
+| **Conditioning channels** | 12 MusicCoCa RVQ tokens + 128 MIDI pitch slots (`-1, 0, 1, 2, 3`) + 1 binary drum flag (`-1, 0, 1`) | 8 input `SpectroStream` RVQ tokens (`-1` when masked/standalone) + 12 MusicCoCa RVQ tokens (top 4 active during live A2A accompaniment matching `HelloA2A`'s `style_resolution = 4`, all 12 in standalone; text prompts projected via `mapper.tflite` with `use_mapper=True`) + 1 target stem-role token (`bass`, `drums`, `other`, `+`-combinations, or `-1` auto; default `bass+drums+other`) |
 | **MIDI / drum-pianoroll inputs** | Supported (`notes`, `drums`) | **Removed** — rhythm, tempo, and harmony are inferred directly from live input audio + target stem role |
 | **Conditioning Encoder** (`mrt2_base` vs `mrt3_base`) | **4 layers × 1024d**, FFN 4096, 8 heads × 128, `horizon=25` (1 s/layer) | **10 layers × 3072d**, FFN 8192, 24 heads × 128, `horizon=50` (2 s/layer → **40 s input receptive field**) |
 | **Temporal Decoder** (`mrt2_base` vs `mrt3_base`) | **20 layers × 3072d**, FFN 8192, 24 heads × 128, `horizon=25` (**20 s output RF**) | **10 layers × 3072d**, FFN 8192, 24 heads × 128, `horizon=50` self-attention + streaming cross-attention to encoder (**20 s output RF**, **40 s input RF**) |
 | **Depth Decoder** | 6 layers × 1024d, FFN 4096, 8 heads × 128 (12 RVQ tokens/frame) | Identical (6 layers × 1024d, FFN 4096, 8 heads × 128) |
 | **Positional encoding & sinks** | NoPE (`use_rope=False`) + 1 learned attention-sink embedding | **RoPE** (`use_rope=True`) + learned attention-sink **scalars** (`use_attention_sink_scalars=True`) |
 | **Discretized CFG tokens** | `musiccoca`, `notes`, `drums` ∈ `[-1, 7]` (step 1.0) | `musiccoca` ∈ `[-1, 4]` (step 0.2), `audio` ∈ `[0, 2]` (step 0.1), `role` ∈ `[-1, 4]` (step 0.2) — single-pass CFG distillation |
-| **Reference operating point** | `temp=1.1`, `top_k=50`, `cfg_musiccoca=1.6`, `cfg_notes=2.4`, `cfg_drums=4.0` | `temp=1.0`, `top_k=30`, `cfg_musiccoca=1.4`, `cfg_audio=0.6`, `cfg_role=3.6` |
+| **Reference operating point** | `temp=1.1`, `top_k=50`, `cfg_musiccoca=1.6`, `cfg_notes=2.4`, `cfg_drums=4.0` | `temp=1.0`, `top_k=30`, `dad_alpha=1.0` ("Coherence"), `role="bass+drums+other"`, `style_rvq_levels=4` (live A2A) / `None` (standalone), `cfg_musiccoca=1.4`, `cfg_audio=0.6`, `cfg_role=3.6` (`examples/hello_a2a/HelloA2aProcessor.h`) |
 | **Weights & RAM** | `mrt2_small`: ~443 MB (~2 GB RAM); `mrt2_base`: ~2.8 GB (~6 GB RAM) | `mrt3_base`: ~2.71 GB 8-bit quantized `.mlxfn` (~6 GB RAM) |
 
 ## Causal anticipation & cross-deck phase alignment
@@ -34,10 +34,20 @@ three training mechanisms:
    oscillatory clock subspaces in the 3072d residual stream: one tracking the
    partner's tempo/phase via cross-attention, and one tracking its own tempo via
    self-attention.)
-2. **Distance-Aware Dropout (`dad_alpha=0.9`, `temporal_self_attention_dropout_prob=0.999`)**
-   plus decoder noise injection prevent autoregressive exposure bias, forcing the
-   decoder to keep attending to live cross-attention changes rather than locking
-   into its own past tokens.
+2. **Distance-Aware Dropout (`dad_alpha=0.9` during training, `temporal_self_attention_dropout_prob=0.999`)**
+   plus decoder noise injection prevent autoregressive exposure bias during
+   training. Notably, `mrt3_base.mlxfn` exports `dad_alpha` as a live runtime
+   input (`signature_has_dad_alpha=true`): leaving `MagentaRTSystemMlxfn` at the
+   training default (`0.9`) applies deterministic inference-time decay
+   ($\text{keep\_prob}(d) = 0.001 + 0.9^d$, a ~260 ms half-life that drops
+   self-attention to 7.3% at 1 s) and causes short-horizon arpeggiation when
+   partner audio does not supply continuous harmony. Matching `HelloA2A`
+   (`HelloA2aProcessor.h`), LSDJ defaults `dad_alpha` (**Coherence**) to `1.0`
+   (preserving the full 20 s output memory) and exposes `[0.80, 1.00]` in the
+   Performance Drawer and MCP `set_a2a`, paired with `HelloA2A`'s
+   `role="bass+drums+other"` (`target_role=6`) and `style_rvq_levels=4`
+   (`style_resolution=4`, cutting live A2A note-onset density by ~31% on `"deep house"`
+   while keeping `use_mapper=True` on text prompts so output RMS stays full).
 3. **Single-pass CFG distillation + 8-bit quantization** collapse multi-branch
    classifier-free guidance into learned conditioning tokens so each 40 ms step
    runs in a single forward pass (<40 ms/frame on M2 Max / M3 Max / M4 Pro / M5).

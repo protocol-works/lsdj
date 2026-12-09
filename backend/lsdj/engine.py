@@ -69,11 +69,22 @@ CFG_MUSICCOCA = 1.6
 CFG_NOTES = 2.4
 CFG_DRUMS = 4.0
 
-# MRT3 / Audio-to-Audio (A2A) operating point and conditioning bounds
-# (MODEL-MRT3.md, docs/audio_to_audio.md, magenta_rt/config.py). Unlike MRT2,
-# MRT3 takes streaming input audio tokens + MusicCoCa style + a target role
-# token, with guidance scales discretized to [-1, 4] (style, role) and [0, 2]
-# (input audio).
+# MRT3 / Audio-to-Audio (A2A) operating point and conditioning bounds,
+# aligned with the Magenta RT3 demo app (`examples/hello_a2a/HelloA2aProcessor.h`
+# and `HelloA2aController.mm`) and `docs/audio_to_audio.md`:
+# - `A2A_DAD_ALPHA = 1.0` ("Coherence"): `MagentaRTSystemMlxfn` defaults
+#   `dad_alpha` to `model.temporal_dropout_alpha = 0.9` (~260 ms self-attention
+#   half-life, decaying own-output memory to 7% at 1 s and causing short-horizon
+#   arpeggiation); `HelloA2A` defaults `dad_alpha` to `1.0` (`[0.8, 1.0]`) so
+#   the full 20 s temporal self-attention horizon stays intact unless lowered.
+# - `A2A_DEFAULT_ROLE = "bass+drums+other"`: `HelloA2A` defaults `target_role`
+#   to `6` (all three stems active) rather than masked `-1` while `cfg_role` is
+#   `3.6`, avoiding high role guidance against an unconditioned role token.
+# - `A2A_STYLE_RVQ_LEVELS = 4`: `HelloA2A` sets `style_resolution = 4` during
+#   live accompaniment so macro harmonic/timbral MusicCoCa tokens guide style
+#   without noisy fine RVQ residuals driving busy surface subdivisions;
+#   standalone generation (`input_audio=None`) passes `style_rvq_levels=None`
+#   (all 12 levels, matching `magenta_rt/mlx/generate.py`).
 A2A_ROLES = (
     "bass",
     "drums",
@@ -83,17 +94,22 @@ A2A_ROLES = (
     "drums+other",
     "bass+drums+other",
 )
+A2A_DEFAULT_ROLE = "bass+drums+other"
 A2A_MIN_CFG_MUSICCOCA = -1.0
 A2A_MAX_CFG_MUSICCOCA = 4.0
 A2A_MIN_CFG_AUDIO = 0.0
 A2A_MAX_CFG_AUDIO = 2.0
 A2A_MIN_CFG_ROLE = -1.0
 A2A_MAX_CFG_ROLE = 4.0
+A2A_MIN_DAD_ALPHA = 0.8
+A2A_MAX_DAD_ALPHA = 1.0
 A2A_TEMPERATURE = 1.0
 A2A_TOP_K = 30
+A2A_DAD_ALPHA = 1.0
 A2A_CFG_MUSICCOCA = 1.4
 A2A_CFG_AUDIO = 0.6
 A2A_CFG_ROLE = 3.6
+A2A_STYLE_RVQ_LEVELS = 4
 
 # Conditioning channel keys expected by MagentaRTSystemStdMlxfn (magenta_rt.config).
 _MUSICCOCA_KEY = "mulan_tokens_25hz"
@@ -163,6 +179,7 @@ class DeckEngine:
                 size=model,
                 temperature=A2A_TEMPERATURE,
                 top_k=A2A_TOP_K,
+                dad_alpha=A2A_DAD_ALPHA,
                 cfg_scales={
                     "musiccoca": A2A_CFG_MUSICCOCA,
                     "audio": A2A_CFG_AUDIO,
@@ -189,12 +206,13 @@ class DeckEngine:
         self._notes: list[int] | None = None
         self._drums: int | None = None
         self._drums_cfg: float | None = None
-        self._role: str | None = None
+        self._role: str | None = A2A_DEFAULT_ROLE if self._is_a2a else None
         # Live generation params (issue #84 / MRT3): initialised to the model
         # family's reference baseline, overridden per deck by set_generation
         # (MRT2) or set_a2a_params (MRT3) and applied to every generate() call.
         self._temperature = A2A_TEMPERATURE if self._is_a2a else TEMPERATURE
         self._top_k = A2A_TOP_K if self._is_a2a else TOP_K
+        self._dad_alpha = A2A_DAD_ALPHA
         self._cfg_musiccoca = A2A_CFG_MUSICCOCA if self._is_a2a else CFG_MUSICCOCA
         self._cfg_notes = CFG_NOTES
         self._cfg_audio = A2A_CFG_AUDIO
@@ -363,9 +381,11 @@ class DeckEngine:
         cfg_musiccoca: float,
         cfg_audio: float,
         cfg_role: float,
+        dad_alpha: float = A2A_DAD_ALPHA,
     ) -> None:
-        """Set the MRT3 accompaniment operating point: target role plus sampling
-        and guidance scales (`musiccoca`, `audio`, `role`)."""
+        """Set the MRT3 accompaniment operating point: target role, sampling,
+        temporal coherence (`dad_alpha`), and guidance scales (`musiccoca`,
+        `audio`, `role`)."""
         if role is not None and role not in A2A_ROLES:
             raise ValueError(f"role must be one of {A2A_ROLES} or None")
         if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < MIN_TOP_K:
@@ -379,12 +399,15 @@ class DeckEngine:
             ),
             ("cfg_audio", cfg_audio, A2A_MIN_CFG_AUDIO, A2A_MAX_CFG_AUDIO),
             ("cfg_role", cfg_role, A2A_MIN_CFG_ROLE, A2A_MAX_CFG_ROLE),
+            ("dad_alpha", dad_alpha, A2A_MIN_DAD_ALPHA, A2A_MAX_DAD_ALPHA),
         ):
             if not lo <= value <= hi:
                 raise ValueError(f"{name} must be in [{lo}, {hi}]")
         self._role = role
         self._temperature = max(MIN_TEMPERATURE, temperature)
         self._top_k = top_k
+        self._dad_alpha = dad_alpha
+        self._system.dad_alpha = dad_alpha
         self._cfg_musiccoca = cfg_musiccoca
         self._cfg_audio = cfg_audio
         self._cfg_role = cfg_role
@@ -399,13 +422,14 @@ class DeckEngine:
 
     def _effective_role(self) -> str | None:
         role = getattr(self, "_role", None)
-        if role is not None:
-            return role
         # Fallback for callers (e.g. MCP set_drums) that suppress drums without
-        # naming an explicit MRT3 role.
+        # naming an explicit drumless MRT3 role.
         if self._drums == 0:
-            return "bass+other"
-        return None
+            if role is None:
+                return "bass+other"
+            parts = [part for part in role.split("+") if part != "drums"]
+            return "+".join(parts) if parts else None
+        return role
 
     def set_chunk_frames(self, frames: int) -> None:
         """Set the per-chunk frame count (the ADR-0023 performance knob).
@@ -441,6 +465,7 @@ class DeckEngine:
         chunk length follows the held performance knob (set_chunk_frames).
         """
         if getattr(self, "_is_a2a", False):
+            self._system.dad_alpha = getattr(self, "_dad_alpha", A2A_DAD_ALPHA)
             waveform, self._state = self._system.generate(
                 input_audio=None,
                 style=self._style,
@@ -453,6 +478,7 @@ class DeckEngine:
                 temperature=self._temperature,
                 top_k=self._top_k,
                 frames=self._chunk_frames,
+                style_rvq_levels=None,
                 state=self._state,
             )
             return waveform.samples.astype(np.float32).tobytes()
@@ -509,6 +535,7 @@ class DeckEngine:
             samples=samples.reshape(-1, CHANNELS).astype(np.float32),
             sample_rate=SAMPLE_RATE,
         )
+        self._system.dad_alpha = getattr(self, "_dad_alpha", A2A_DAD_ALPHA)
         waveform, self._state = self._system.generate(
             input_audio=in_waveform,
             style=self._style,
@@ -520,6 +547,7 @@ class DeckEngine:
             },
             temperature=self._temperature,
             top_k=self._top_k,
+            style_rvq_levels=A2A_STYLE_RVQ_LEVELS,
             state=self._state,
         )
         if waveform.samples.size == 0:
@@ -540,6 +568,7 @@ class DeckEngine:
         pieces = []
         for _ in range(math.ceil(seconds / CHUNK_SECONDS)):
             if getattr(self, "_is_a2a", False):
+                self._system.dad_alpha = getattr(self, "_dad_alpha", A2A_DAD_ALPHA)
                 waveform, state = self._system.generate(
                     input_audio=None,
                     style=style,
@@ -552,6 +581,7 @@ class DeckEngine:
                     temperature=self._temperature,
                     top_k=self._top_k,
                     frames=FRAMES_PER_CHUNK,
+                    style_rvq_levels=None,
                     state=state,
                 )
             else:
