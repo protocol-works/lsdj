@@ -75,18 +75,23 @@ pub const GEN_TOP_K_MAX: u32 = 1024;
 
 /// The reset-to-default baseline for MRT3 live audio-to-audio accompaniment
 /// params (`docs/spike-mrt3.md`), matching the `magenta-realtime` v3.0.0
-/// `hello_a2a` / `MagentaRTSystemA2AMlxfn` operating point. Cross-boundary
-/// duplication that must stay in step: `backend/lsdj/engine.py` (`A2A_*`) and
-/// `frontend/src/deck/PerformanceDrawer.tsx` (`A2A_FALLBACK`).
+/// `hello_a2a` demo app (`HelloA2aProcessor.h` / `HelloA2aController.mm`).
+/// Cross-boundary duplication that must stay in step: `backend/lsdj/engine.py`
+/// (`A2A_*`) and `frontend/src/deck/PerformanceDrawer.tsx` (`A2A_FALLBACK`).
+pub const DEFAULT_A2A_ROLE: A2aRoleSnap = A2aRoleSnap::BassDrumsOther;
 pub const DEFAULT_A2A_TEMPERATURE: f32 = 1.0;
 pub const DEFAULT_A2A_TOP_K: u32 = 30;
+pub const DEFAULT_A2A_COHERENCE: f32 = 1.0;
 pub const DEFAULT_A2A_CFG_MUSICCOCA: f32 = 1.4;
 pub const DEFAULT_A2A_CFG_AUDIO: f32 = 0.6;
 pub const DEFAULT_A2A_CFG_ROLE: f32 = 3.6;
 
-// Exposed slider bounds for MRT3 audio-to-audio CFG scales (`hello_a2a` UI +
-// `MagentaRTSystemA2AMlxfn` quantized guidance grids): prompt (`cfg_musiccoca`)
-// and role (`cfg_role`) share [0, 4], input audio (`cfg_audio`) is [0, 2].
+// Exposed slider bounds for MRT3 audio-to-audio controls (`hello_a2a` UI
+// `kParamSpecs` + `MagentaRTSystemA2AMlxfn` quantized guidance grids):
+// coherence (`dad_alpha`) is [0.8, 1.0], prompt (`cfg_musiccoca`) and role
+// (`cfg_role`) share [0, 4], input audio (`cfg_audio`) is [0, 2].
+pub const A2A_COHERENCE_MIN: f32 = 0.8;
+pub const A2A_COHERENCE_MAX: f32 = 1.0;
 pub const A2A_CFG_STYLE_MIN: f32 = 0.0;
 pub const A2A_CFG_STYLE_MAX: f32 = 4.0;
 pub const A2A_CFG_AUDIO_MIN: f32 = 0.0;
@@ -540,12 +545,17 @@ pub struct A2aSnap {
     /// when standalone or waiting for the opposite deck to play).
     #[serde(skip_deserializing)]
     pub following_live: bool,
-    /// Target accompaniment stem role (`None` = auto/masked).
+    /// Target accompaniment stem role (`None` = auto/masked; defaults to full
+    /// `bass+drums+other` like `HelloA2A`).
     pub role: Option<A2aRoleSnap>,
     /// Sampling temperature (randomness).
     pub temperature: f32,
     /// Sampling top-k.
     pub top_k: u32,
+    /// Temporal self-attention coherence (`dad_alpha`), `[0.8, 1.0]`. `1.0`
+    /// preserves the full 20 s output memory (`HelloA2A` default); lower values
+    /// decay past self-attention faster so the deck snaps harder to live input.
+    pub coherence: f32,
     /// Prompt/style adherence (`cfg_musiccoca`), `[0, 4]`.
     pub cfg_musiccoca: f32,
     /// Input-audio adherence (`cfg_audio`), `[0, 2]`.
@@ -559,9 +569,10 @@ impl Default for A2aSnap {
         A2aSnap {
             follow: true,
             following_live: false,
-            role: None,
+            role: Some(DEFAULT_A2A_ROLE),
             temperature: DEFAULT_A2A_TEMPERATURE,
             top_k: DEFAULT_A2A_TOP_K,
+            coherence: DEFAULT_A2A_COHERENCE,
             cfg_musiccoca: DEFAULT_A2A_CFG_MUSICCOCA,
             cfg_audio: DEFAULT_A2A_CFG_AUDIO,
             cfg_role: DEFAULT_A2A_CFG_ROLE,
@@ -591,6 +602,12 @@ impl A2aSnap {
                 DEFAULT_A2A_TEMPERATURE,
             ),
             top_k: self.top_k.clamp(GEN_TOP_K_MIN, GEN_TOP_K_MAX),
+            coherence: clamp_finite(
+                self.coherence,
+                A2A_COHERENCE_MIN,
+                A2A_COHERENCE_MAX,
+                DEFAULT_A2A_COHERENCE,
+            ),
             cfg_musiccoca: clamp_finite(
                 self.cfg_musiccoca,
                 A2A_CFG_STYLE_MIN,
@@ -622,6 +639,7 @@ pub struct A2aPatch {
     pub role: Option<A2aRoleArg>,
     pub temperature: Option<f32>,
     pub top_k: Option<u32>,
+    pub coherence: Option<f32>,
     pub cfg_musiccoca: Option<f32>,
     pub cfg_audio: Option<f32>,
     pub cfg_role: Option<f32>,
@@ -640,6 +658,9 @@ impl A2aPatch {
         }
         if let Some(v) = self.top_k {
             base.top_k = v;
+        }
+        if let Some(v) = self.coherence {
+            base.coherence = v;
         }
         if let Some(v) = self.cfg_musiccoca {
             base.cfg_musiccoca = v;
@@ -660,6 +681,7 @@ impl A2aPatch {
 pub enum A2aField {
     Temperature,
     TopK,
+    Coherence,
     CfgMusiccoca,
     CfgAudio,
     CfgRole,
@@ -674,6 +696,10 @@ impl A2aField {
             },
             A2aField::TopK => A2aPatch {
                 top_k: Some(DEFAULT_A2A_TOP_K),
+                ..A2aPatch::default()
+            },
+            A2aField::Coherence => A2aPatch {
+                coherence: Some(DEFAULT_A2A_COHERENCE),
                 ..A2aPatch::default()
             },
             A2aField::CfgMusiccoca => A2aPatch {
@@ -1685,12 +1711,16 @@ mod tests {
 
     #[test]
     fn a2a_params_clamp_patch_reset_and_preserve_following_live() {
+        assert_eq!(A2aSnap::default().role, Some(DEFAULT_A2A_ROLE));
+        assert_eq!(A2aSnap::default().coherence, DEFAULT_A2A_COHERENCE);
+
         let over = A2aSnap {
             follow: false,
             following_live: true,
             role: Some(A2aRoleSnap::BassDrums),
             temperature: 9.0,
             top_k: 9999,
+            coherence: 0.2,
             cfg_musiccoca: 7.0,
             cfg_audio: 5.0,
             cfg_role: 8.0,
@@ -1698,18 +1728,21 @@ mod tests {
         .clamped();
         assert_eq!(over.temperature, GEN_TEMPERATURE_MAX);
         assert_eq!(over.top_k, GEN_TOP_K_MAX);
+        assert_eq!(over.coherence, A2A_COHERENCE_MIN);
         assert_eq!(over.cfg_musiccoca, A2A_CFG_STYLE_MAX);
         assert_eq!(over.cfg_audio, A2A_CFG_AUDIO_MAX);
         assert_eq!(over.cfg_role, A2A_CFG_ROLE_MAX);
 
         let patched = A2aPatch {
             role: Some(A2aRoleArg::DrumsOther),
+            coherence: Some(0.92),
             cfg_audio: Some(1.2),
             ..A2aPatch::default()
         }
         .apply(A2aSnap::default());
         assert_eq!(patched.role, Some(A2aRoleSnap::DrumsOther));
         assert_eq!(patched.role.unwrap().as_wire_str(), "drums+other");
+        assert_eq!(patched.coherence, 0.92);
         assert_eq!(patched.cfg_audio, 1.2);
         assert_eq!(patched.cfg_role, DEFAULT_A2A_CFG_ROLE);
 
@@ -1722,6 +1755,8 @@ mod tests {
 
         let reset = A2aField::CfgAudio.reset_patch().apply(cleared_role);
         assert_eq!(reset.cfg_audio, DEFAULT_A2A_CFG_AUDIO);
+        let reset_coherence = A2aField::Coherence.reset_patch().apply(reset);
+        assert_eq!(reset_coherence.coherence, DEFAULT_A2A_COHERENCE);
 
         let mut state = InterfaceState::default();
         state.set_a2a_following_live(1, true);

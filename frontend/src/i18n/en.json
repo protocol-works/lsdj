@@ -324,6 +324,7 @@
       "names": {
         "temperature": "Temperature",
         "topK": "Top-k",
+        "coherence": "Coherence",
         "promptAdherence": "Prompt adherence",
         "noteAdherence": "Note adherence",
         "inputAdherence": "Input adherence",
@@ -342,11 +343,13 @@
           "bass": "Bass",
           "other": "Other"
         },
-        "roleHint": "Pick which stems this deck plays alongside the mix, or Auto to let MRT3 decide.",
+        "roleHint": "Pick which stems this deck plays alongside the mix (all three on by default), or Auto to let MRT3 decide.",
         "inputAdherence": "Input adherence — {{value}}",
         "inputAdherenceHint": "How tightly accompaniment locks onto deck {{deck}}'s audio (0–2): higher mirrors its groove closely, lower plays looser. ~0.6 default.",
         "roleAdherence": "Role adherence — {{value}}",
         "roleAdherenceHint": "How strictly MRT3 stays within the selected stem role (0–4): higher isolates the stems, lower blends freely. ~3.6 default.",
+        "coherence": "Coherence — {{value}}",
+        "coherenceHint": "How closely MRT3 remembers its own past harmony (0.80–1.00): 1.00 preserves full 20 s continuity (default), lowering helps snap faster to deck {{deck}} changes.",
         "temperatureHint": "Sampling randomness (0–3): higher wanders, lower repeats. ~1.0 is the MRT3 default.",
         "topKHint": "How many candidate tokens sampling weighs (1–1024): higher is more varied, lower more focused. ~30 is the MRT3 default.",
         "promptAdherenceHint": "How strictly accompaniment follows the style prompt (0–4): higher locks on, lower drifts. ~1.4 is the MRT3 default."

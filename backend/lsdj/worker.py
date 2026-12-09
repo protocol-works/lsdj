@@ -17,7 +17,7 @@ import logging
 import queue
 import time
 
-from .engine import CHANNELS, DeckEngine, SAMPLE_RATE
+from .engine import A2A_DAD_ALPHA, CHANNELS, DeckEngine, SAMPLE_RATE
 
 logger = logging.getLogger(__name__)
 
@@ -277,6 +277,7 @@ def run_deck_worker(
                         cmd["cfg_musiccoca"],
                         cmd["cfg_audio"],
                         cmd["cfg_role"],
+                        cmd.get("dad_alpha", A2A_DAD_ALPHA),
                     )
                 except Exception:
                     logger.exception("deck %s: set_a2a_params failed", deck_id)

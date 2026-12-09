@@ -323,6 +323,7 @@ export type A2aConfig = {
   role: A2aRole | null
   temperature: number
   topK: number
+  coherence: number
   cfgMusiccoca: number
   cfgAudio: number
   cfgRole: number
@@ -334,6 +335,7 @@ export type A2aPatch = {
   role?: A2aRoleArg
   temperature?: number
   topK?: number
+  coherence?: number
   cfgMusiccoca?: number
   cfgAudio?: number
   cfgRole?: number
@@ -343,6 +345,7 @@ export type A2aPatch = {
 export type A2aField =
   | 'temperature'
   | 'topK'
+  | 'coherence'
   | 'cfgMusiccoca'
   | 'cfgAudio'
   | 'cfgRole'

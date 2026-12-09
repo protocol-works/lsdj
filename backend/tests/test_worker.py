@@ -71,14 +71,29 @@ class FakeEngine:
         self.generation.append((temperature, top_k, cfg_musiccoca, cfg_notes))
 
     def set_a2a_params(
-        self, role, temperature, top_k, cfg_musiccoca, cfg_audio, cfg_role
+        self,
+        role,
+        temperature,
+        top_k,
+        cfg_musiccoca,
+        cfg_audio,
+        cfg_role,
+        dad_alpha=1.0,
     ):
         if getattr(self, "fail_set_a2a", False):
             raise ValueError("bad a2a params")
         if not hasattr(self, "a2a_params"):
             self.a2a_params = []
         self.a2a_params.append(
-            (role, temperature, top_k, cfg_musiccoca, cfg_audio, cfg_role)
+            (
+                role,
+                temperature,
+                top_k,
+                cfg_musiccoca,
+                cfg_audio,
+                cfg_role,
+                dad_alpha,
+            )
         )
 
     def reset_a2a_encoder(self):
@@ -420,9 +435,10 @@ def test_a2a_mode_streams_epoch_tagged_audio_and_ignores_stale_epochs(deck):
         cfg_musiccoca=1.4,
         cfg_audio=0.6,
         cfg_role=3.6,
+        dad_alpha=0.96,
     )
     assert deck.next_event("a2a_params_applied")["effective_from_chunk"] == 0
-    assert deck.engine.a2a_params[-1] == ("drums", 1.0, 30, 1.4, 0.6, 3.6)
+    assert deck.engine.a2a_params[-1] == ("drums", 1.0, 30, 1.4, 0.6, 3.6, 0.96)
 
     deck.send(type="set_a2a_active", active=True, epoch=7)
     deck.send(type="play")
