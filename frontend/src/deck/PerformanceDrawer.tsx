@@ -155,6 +155,7 @@ export function PerformanceDrawer({
   const generation = snap?.generation ?? GENERATION_FALLBACK
   const a2aModel = isA2aModel(snap?.model)
   const a2a = snap?.a2a ?? A2A_FALLBACK
+  const inputLive = Boolean(storeState?.input?.device)
   const otherDeckLabel = deckId === 'a' ? 'B' : 'A'
   const roleParts = useMemo(() => parseRoleParts(a2a.role), [a2a.role])
 
@@ -259,7 +260,12 @@ export function PerformanceDrawer({
               {!a2a.follow
                 ? t('deck.perform.a2a.statusStandalone')
                 : a2a.followingLive
-                  ? t('deck.perform.a2a.statusFollowing', { deck: otherDeckLabel })
+                  ? t(
+                      inputLive
+                        ? 'deck.perform.a2a.statusFollowingInput'
+                        : 'deck.perform.a2a.statusFollowing',
+                      { deck: otherDeckLabel },
+                    )
                   : t('deck.perform.a2a.statusWaiting', { deck: otherDeckLabel })}
             </p>
             <div className="deck__perform-divider" />

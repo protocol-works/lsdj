@@ -1693,6 +1693,12 @@
   margin-top: var(--space-3);
 }
 
+/* Live input: the explanatory copy under a control. */
+.settings-input__hint {
+  margin: 0;
+  color: var(--color-text-muted);
+}
+
 /* AI co-DJ (MCP): a read-only endpoint + token to copy into a client config. */
 .settings-mcp {
   display: flex;

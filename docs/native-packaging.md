@@ -51,7 +51,8 @@ overlay, so they remain lightweight source-tree builds and retain the existing
 The bundle ships hardened-runtime entitlements
 ([`src-tauri/entitlements.plist`](../src-tauri/entitlements.plist): JIT for
 WKWebView + MLX/LLVM, library validation disabled for the frozen backend's
-dylibs). Its permanent bundle identifier is `works.protocol.lsdj`, and release
+dylibs, audio input for the live input — whose permission prompt text is the
+`NSMicrophoneUsageDescription` in [`src-tauri/Info.plist`](../src-tauri/Info.plist)). Its permanent bundle identifier is `works.protocol.lsdj`, and release
 verification rejects an artifact signed by any Apple team other than Daniel
 Peter's Developer ID team (`A293544336`). There are two deliberately different
 build recipes:

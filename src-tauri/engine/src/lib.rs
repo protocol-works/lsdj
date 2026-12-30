@@ -38,6 +38,7 @@
 
 mod fx;
 mod graph;
+mod input;
 mod loops;
 mod playback;
 mod ring;
@@ -59,6 +60,7 @@ pub mod device;
 use std::sync::Arc;
 
 use graph::MixGraph;
+use input::{FrameDelay, LiveInput};
 use loops::{LoopBank, LOOP_CROSSFADE_FRAMES, MIN_LOOP_FRAMES, MIN_STYLE_SAMPLE_FRAMES};
 use playback::{BufferSource, DeckSource};
 use ring::{new_deck_ring, RingConsumer, RingProducer};
@@ -113,6 +115,15 @@ pub const A2A_ANTICIPATION_FRAMES: usize = 8 * A2A_STEP_FRAMES;
 pub const A2A_PREBUFFER_FRAMES: usize = 2 * A2A_STEP_FRAMES;
 /// Cross-deck A2A tap ring capacity in stereo frames (1 s @ 48 kHz).
 pub const A2A_TAP_RING_FRAMES: usize = SAMPLE_RATE as usize;
+/// The most a follower may lead its tap (4 steps = 160 ms), leaving the other
+/// half of the anticipation budget for the first step's inference round trip.
+pub const A2A_MAX_LEAD_FRAMES: usize = 4 * A2A_STEP_FRAMES;
+
+/// Live-input ring capacity in stereo frames (1 s @ 48 kHz).
+pub const INPUT_RING_FRAMES: usize = SAMPLE_RATE as usize;
+/// Smallest live-input playout cushion in stereo frames (20 ms): enough to ride
+/// out the render thread's block jitter against a 256-frame capture callback.
+pub const INPUT_CUSHION_FRAMES: usize = 960;
 
 /// Identifies a deck. Slice 1 has exactly [`DECK_COUNT`] decks; `DeckId` is a
 /// thin index newtype so callers don't pass bare `usize`s and later slices can
@@ -191,6 +202,14 @@ impl DeckHandle {
     }
 }
 
+/// One follower deck's A2A tap: the ring its sidecar forwarder drains, and the
+/// delay that holds the tapped deck back by the follower's lead (see
+/// [`Engine::start_a2a_follow`]).
+struct A2aTap {
+    producer: rtrb::Producer<f32>,
+    deck_delay: FrameDelay,
+}
+
 /// The device-free audio engine core. Owns the consumer half of every deck ring,
 /// the mix graph, and the telemetry. [`Engine::render`] is the only RT entry
 /// point; everything else is non-RT control/setup.
@@ -219,10 +238,18 @@ pub struct Engine {
     /// after the cue/master blend so it stays audible in the phones wherever the
     /// cue knob sits. Built off the RT path (`audition_play`); `render` only reads.
     audition: Option<BufferSource>,
-    /// Per-deck cross-deck A2A tap producers (MRT3): when `a2a_taps[d]` is `Some`,
-    /// `render_inner` pushes every rendered pre-EQ/FX stereo frame of the opposite
-    /// deck (`1 - d`) into it wait-free so deck `d`'s MRT3 sidecar accompanies it.
-    a2a_taps: Vec<Option<rtrb::Producer<f32>>>,
+    /// Per-deck A2A taps (MRT3): when `a2a_taps[d]` is `Some`, `render_inner`
+    /// pushes every rendered pre-EQ/FX stereo frame of the opposite deck
+    /// (`1 - d`), plus the live input, into it wait-free so deck `d`'s MRT3
+    /// sidecar accompanies them.
+    a2a_taps: Vec<Option<A2aTap>>,
+    /// The live audio input (a microphone or line-in), `None` while no capture
+    /// device is open. Summed into every A2A tap, and into the master when
+    /// `input_monitor` is on.
+    input: Option<LiveInput>,
+    /// Linear gain applied to the live input at its head (tap, monitor, meter).
+    input_gain: f32,
+    input_monitor: bool,
     graph: MixGraph,
     telemetry: Arc<Telemetry>,
 }
@@ -238,6 +265,9 @@ impl Engine {
             loops: (0..DECK_COUNT).map(|_| LoopBank::new()).collect(),
             audition: None,
             a2a_taps: (0..DECK_COUNT).map(|_| None).collect(),
+            input: None,
+            input_gain: 1.0,
+            input_monitor: false,
             graph: MixGraph::new(),
             telemetry: Arc::new(Telemetry::new()),
         }
@@ -790,19 +820,53 @@ impl Engine {
         }
     }
 
-    /// Engage live MRT3 cross-deck A2A accompaniment on `deck_index`: tap the
-    /// opposite deck's pre-EQ/FX channel-head audio into `tap`, flush any stale
-    /// free-run cushion on `deck_index`, and count down [`A2A_ANTICIPATION_FRAMES`]
-    /// (320 ms) before popping the first generated accompaniment frame so output
-    /// lands sample-aligned with the tapped source deck. Non-RT.
-    pub fn start_a2a_follow(&mut self, deck_index: usize, tap: rtrb::Producer<f32>) {
+    /// Engage live MRT3 A2A accompaniment on `deck_index`: tap the opposite
+    /// deck's pre-EQ/FX channel-head audio plus the live input into `tap`, flush
+    /// any stale free-run cushion on `deck_index`, and count down before popping
+    /// the first generated accompaniment frame so output lands sample-aligned
+    /// with its source.
+    ///
+    /// `lead_frames` (clamped to [`A2A_MAX_LEAD_FRAMES`]) is how far the follower
+    /// runs ahead of its tap. Zero aligns it with the tapped deck in the mix: the
+    /// full [`A2A_ANTICIPATION_FRAMES`] (320 ms) countdown. A musician playing
+    /// into the live input is heard in the room *before* the engine captures
+    /// them, and the follower is heard *after* it renders, so with the round-trip
+    /// latency as the lead the countdown shortens by it and the accompaniment
+    /// lands on their beat. The tapped deck is delayed by the same lead, which
+    /// keeps the tap a picture of the room: the deck as the speakers play it,
+    /// against the musician as the microphone hears them. Non-RT.
+    pub fn start_a2a_follow(
+        &mut self,
+        deck_index: usize,
+        tap: rtrb::Producer<f32>,
+        lead_frames: usize,
+    ) {
         assert!(deck_index < DECK_COUNT, "deck index {deck_index} out of range");
+        let lead_frames = lead_frames.min(A2A_MAX_LEAD_FRAMES);
+        let countdown_frames = A2A_ANTICIPATION_FRAMES - lead_frames;
         if let Some(DeckSource::Realtime(ring)) = self.decks[deck_index].as_mut() {
-            ring.start_a2a_countdown(A2A_ANTICIPATION_FRAMES);
+            ring.start_a2a_countdown(countdown_frames);
         } else if let Some(ring) = self.parked_rings[deck_index].as_mut() {
-            ring.start_a2a_countdown(A2A_ANTICIPATION_FRAMES);
+            ring.start_a2a_countdown(countdown_frames);
         }
-        self.a2a_taps[deck_index] = Some(tap);
+        self.a2a_taps[deck_index] =
+            Some(A2aTap { producer: tap, deck_delay: FrameDelay::new(lead_frames) });
+    }
+
+    /// Install the live input's ring consumer (`None` closes it). Playout holds
+    /// `cushion_frames` of buffered audio. Non-RT.
+    pub fn set_input(&mut self, input: Option<(rtrb::Consumer<f32>, usize)>) {
+        self.input = input.map(|(consumer, cushion_frames)| LiveInput::new(consumer, cushion_frames));
+    }
+
+    /// Set the live input's linear gain. Non-RT.
+    pub fn set_input_gain(&mut self, gain: f32) {
+        self.input_gain = gain.max(0.0);
+    }
+
+    /// Whether the live input is summed into the master (pre-limiter). Non-RT.
+    pub fn set_input_monitor(&mut self, on: bool) {
+        self.input_monitor = on;
     }
 
     /// Disengage live cross-deck A2A accompaniment on `deck_index`, closing its
@@ -896,8 +960,12 @@ impl Engine {
                 ring.account_block(frames);
             }
         }
+        if let Some(input) = self.input.as_mut() {
+            input.account_block();
+        }
 
         let mut master_peak = 0.0f32;
+        let mut input_peak = 0.0f32;
         let mut min_gain = 1.0f32;
         // Per-deck post-fader peaks for the channel meters, folded over the block.
         let mut deck_peaks = [0.0f32; DECK_COUNT];
@@ -920,20 +988,31 @@ impl Engine {
                 *pair = self.loops[d].mix_frame(live);
             }
 
-            // Cross-deck A2A tap (MRT3): push the opposite deck's pre-EQ/FX
-            // channel-head frame into any active tap ring. Wait-free SPSC push;
-            // drops whole stereo frames if the non-RT forwarder falls >1 s behind.
+            let (il, ir) = match self.input.as_mut() {
+                Some(input) => {
+                    let (l, r) = input.pop_frame();
+                    (l * self.input_gain, r * self.input_gain)
+                }
+                None => (0.0, 0.0),
+            };
+            input_peak = input_peak.max(il.abs()).max(ir.abs());
+
+            // A2A tap (MRT3): push the opposite deck's pre-EQ/FX channel-head
+            // frame, plus the live input, into any active tap ring. Wait-free
+            // SPSC push; drops whole stereo frames if the non-RT forwarder falls
+            // >1 s behind.
             for d in 0..DECK_COUNT {
                 if let Some(tap) = self.a2a_taps[d].as_mut() {
-                    let (sl, sr) = pairs[1 - d];
-                    if tap.slots() >= CHANNELS as usize {
-                        let _ = tap.push(sl);
-                        let _ = tap.push(sr);
+                    let (sl, sr) = tap.deck_delay.tick(pairs[1 - d]);
+                    if tap.producer.slots() >= CHANNELS as usize {
+                        let _ = tap.producer.push(sl + il);
+                        let _ = tap.producer.push(sr + ir);
                     }
                 }
             }
 
-            let out = self.graph.mix_frame(pairs, &mut deck_levels);
+            let monitor = if self.input_monitor { (il, ir) } else { (0.0, 0.0) };
+            let out = self.graph.mix_frame(pairs, monitor, &mut deck_levels);
             let (ol, or) = out.master;
 
             let base = f * CHANNELS as usize;
@@ -970,6 +1049,7 @@ impl Engine {
             }
         }
         self.telemetry.record_master_peak(master_peak);
+        self.telemetry.record_input_peak(input_peak);
         self.telemetry.record_master_gain_reduction(min_gain);
         for (d, &peak) in deck_peaks.iter().enumerate() {
             self.telemetry.record_deck_peak(d, peak);
@@ -2755,7 +2835,7 @@ mod tests {
 
         let (tap_tx, mut tap_rx) =
             rtrb::RingBuffer::<f32>::new(A2A_TAP_RING_FRAMES * CHANNELS as usize);
-        engine.start_a2a_follow(1, tap_tx);
+        engine.start_a2a_follow(1, tap_tx, 0);
 
         // Post the first A2A generated frame (DC=0.4) as if the sidecar answered
         // during the 320 ms anticipation window.
@@ -2788,5 +2868,93 @@ mod tests {
             aligned[0],
             aligned[1]
         );
+    }
+
+    /// The live input joins the follower's tap, and a lead shortens the
+    /// follower's countdown while holding the tapped deck back by the same
+    /// amount — so the tap pairs the deck as the room hears it with the
+    /// musician as the microphone does.
+    #[test]
+    fn a2a_lead_shortens_the_countdown_and_delays_the_tapped_deck_against_the_input() {
+        let mut engine = Engine::new();
+        let _deck_a = engine.create_deck(0);
+        let mut deck_b = engine.create_deck(1);
+        let lead = A2A_STEP_FRAMES;
+        let countdown = A2A_ANTICIPATION_FRAMES - lead;
+
+        engine.load_track(0, vec![0.25f32; A2A_ANTICIPATION_FRAMES * CHANNELS as usize]);
+        engine.play_track(0);
+        engine.set_volume(0, 0.0);
+        engine.set_crossfade(1.0);
+
+        let (mut input_tx, input_rx) =
+            rtrb::RingBuffer::<f32>::new(INPUT_RING_FRAMES * CHANNELS as usize);
+        for _ in 0..countdown * CHANNELS as usize {
+            input_tx.push(0.125).unwrap();
+        }
+        engine.set_input(Some((input_rx, countdown)));
+
+        let (tap_tx, mut tap_rx) =
+            rtrb::RingBuffer::<f32>::new(A2A_TAP_RING_FRAMES * CHANNELS as usize);
+        engine.start_a2a_follow(1, tap_tx, lead);
+        deck_b.post_pcm(&vec![0.4f32; A2A_STEP_FRAMES * CHANNELS as usize]);
+
+        // The unmonitored input never reaches the master: the countdown is silent.
+        let mut window = vec![1.0f32; countdown * CHANNELS as usize];
+        engine.render(&mut window, countdown);
+        assert!(window.iter().all(|&s| s == 0.0), "silent through the shortened countdown");
+
+        let tap: Vec<f32> = std::iter::from_fn(|| tap_rx.pop().ok()).collect();
+        assert_eq!(tap.len(), countdown * CHANNELS as usize);
+        assert_eq!(tap[0], 0.125, "the input reaches the tap at once");
+        assert_eq!(tap[(lead - 1) * CHANNELS as usize], 0.125, "the deck is still held back");
+        assert_eq!(tap[lead * CHANNELS as usize], 0.375, "the deck joins one lead later");
+
+        let mut aligned = vec![0.0f32; A2A_STEP_FRAMES * CHANNELS as usize];
+        engine.render(&mut aligned, A2A_STEP_FRAMES);
+        assert!(
+            (aligned[0] - 0.4).abs() < 1e-5,
+            "the follower's first frame lands one lead early, got {}",
+            aligned[0]
+        );
+    }
+
+    /// The live input is metered post-gain either way, but heard in the master
+    /// only while monitored.
+    #[test]
+    fn live_input_is_metered_always_and_heard_only_when_monitored() {
+        let mut engine = Engine::new();
+        let _deck_a = engine.create_deck(0);
+        let _deck_b = engine.create_deck(1);
+        let tele = engine.telemetry();
+
+        let (mut input_tx, input_rx) =
+            rtrb::RingBuffer::<f32>::new(INPUT_RING_FRAMES * CHANNELS as usize);
+        engine.set_input(Some((input_rx, BLOCK)));
+        engine.set_input_gain(2.0);
+        let mut out = vec![0.0f32; BLOCK * CHANNELS as usize];
+
+        let mut render_block = |engine: &mut Engine, out: &mut [f32]| {
+            for _ in 0..BLOCK * CHANNELS as usize {
+                input_tx.push(0.1).unwrap();
+            }
+            engine.render(out, BLOCK);
+        };
+
+        render_block(&mut engine, &mut out);
+        assert!(out.iter().all(|&s| s == 0.0), "unmonitored input stays out of the master");
+        assert!((tele.take_input_peak() - 0.2).abs() < 1e-3, "metered post-gain regardless");
+
+        engine.set_input_monitor(true);
+        render_block(&mut engine, &mut out);
+        assert!(
+            out.iter().all(|&s| (s - 0.2).abs() < 1e-3),
+            "monitored input reaches the master at its gain, got {}",
+            out[0]
+        );
+
+        engine.set_input(None);
+        engine.render(&mut out, BLOCK);
+        assert!(out.iter().all(|&s| s == 0.0), "a closed input is silence");
     }
 }

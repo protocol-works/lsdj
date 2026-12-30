@@ -870,6 +870,78 @@ pub struct RecordingSnap {
     pub path: Option<String>,
 }
 
+/// Live-input gain range in dB.
+pub const INPUT_GAIN_DB_RANGE: (f32, f32) = (-24.0, 24.0);
+/// The most latency the live input can be compensated for, in ms — the
+/// engine's `A2A_MAX_LEAD_FRAMES`.
+pub const MAX_INPUT_LATENCY_MS: f32 =
+    lsdj_engine::A2A_MAX_LEAD_FRAMES as f32 * 1000.0 / lsdj_engine::SAMPLE_RATE as f32;
+/// The shipped round-trip latency estimate in ms: the engine's ~75 ms output
+/// ring and ~20 ms input cushion, plus a device buffer and converter each way.
+/// A starting point only — real hardware differs, which is why it is a setting.
+pub const DEFAULT_INPUT_LATENCY_MS: f32 = 120.0;
+
+/// The live audio input (a microphone or line-in) a musician plays into, so an
+/// MRT3 deck with Follow on accompanies them (`docs/spike-mrt3.md`). Persisted
+/// in `settings.json` except `monitor`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct InputSnap {
+    /// The open capture device's name ("" = the input is off).
+    pub device: String,
+    pub gain_db: f32,
+    /// Whether the input is summed into the master. Never read back from disk:
+    /// a live microphone into the speakers at boot is a feedback howl.
+    #[serde(skip_deserializing)]
+    pub monitor: bool,
+    /// The round trip from the musician's sound to an MRT3 follower's reply
+    /// reaching the room, in ms. A follower leads its tap by this much, so the
+    /// accompaniment lands on the musician's beat rather than this far behind.
+    /// Zero aligns it with the monitored input in the mix instead.
+    pub latency_ms: f32,
+}
+
+impl Default for InputSnap {
+    fn default() -> Self {
+        InputSnap {
+            device: String::new(),
+            gain_db: 0.0,
+            monitor: false,
+            latency_ms: DEFAULT_INPUT_LATENCY_MS,
+        }
+    }
+}
+
+impl InputSnap {
+    /// Clamp the numeric fields to their exposed ranges.
+    pub fn clamped(self) -> Self {
+        InputSnap {
+            gain_db: clamp_finite(self.gain_db, INPUT_GAIN_DB_RANGE.0, INPUT_GAIN_DB_RANGE.1, 0.0),
+            latency_ms: clamp_finite(
+                self.latency_ms,
+                0.0,
+                MAX_INPUT_LATENCY_MS,
+                DEFAULT_INPUT_LATENCY_MS,
+            ),
+            ..self
+        }
+    }
+
+    /// The gain as the linear factor the engine applies.
+    pub fn gain(&self) -> f32 {
+        10f32.powf(self.gain_db / 20.0)
+    }
+
+    /// How far an MRT3 follower leads its tap, in frames: the latency while the
+    /// input is open, nothing while it is off.
+    pub fn lead_frames(&self) -> usize {
+        if self.device.is_empty() {
+            return 0;
+        }
+        (self.latency_ms * lsdj_engine::SAMPLE_RATE as f32 / 1000.0).round() as usize
+    }
+}
+
 /// The authoritative interface state — the snapshot shape the webview projects.
 ///
 /// Pre-hydration it holds neutral defaults; on boot the webview replays its
@@ -894,6 +966,8 @@ pub struct InterfaceState {
     pub cue_device: String,
     /// The recordings folder ("" = Downloads).
     pub recordings_folder: String,
+    /// The live audio input (see [`InputSnap`]).
+    pub input: InputSnap,
     /// Whether the standalone MIDI-keyboard window (issue #49) is visible — a
     /// shell-owned window-lifecycle read-back the drawer's toggle button mirrors
     /// (the window lives shell-side; the webview only reflects it).
@@ -910,6 +984,7 @@ impl Default for InterfaceState {
             main_device: String::new(),
             cue_device: String::new(),
             recordings_folder: String::new(),
+            input: InputSnap::default(),
             piano_window_open: false,
         }
     }
@@ -1669,6 +1744,18 @@ impl InterfaceStore {
     /// a successful switch; boot hydration seeds it from the settings file).
     pub fn set_output_devices(&self, main: String, cue: String) {
         self.mutate(move |s| s.set_output_devices(main, cue));
+    }
+
+    /// Edit the live input's settings in place and return the clamped result
+    /// (the input commands write it; boot hydration seeds it).
+    pub fn update_input(&self, edit: impl FnOnce(&mut InputSnap)) -> InputSnap {
+        let mut updated = InputSnap::default();
+        self.mutate(|s| {
+            edit(&mut s.input);
+            s.input = s.input.clone().clamped();
+            updated = s.input.clone();
+        });
+        updated
     }
 
     /// Record the recordings folder ("" = Downloads).

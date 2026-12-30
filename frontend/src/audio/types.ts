@@ -221,6 +221,8 @@ export type AudioEngine = {
   setCueDevice: (name: string) => Promise<void>
   /** Master-bus RMS level, 0..~1 (what the speakers get). */
   getMasterLevel: () => number
+  /** The live input's peak level after its gain, 0..~1; 0 while it is off. */
+  getInputLevel: () => number
   /** The limiter's current gain reduction in dB (≤ 0); 0 when idle. */
   getMasterGainReduction: () => number
   /** Start capturing the master bus (exactly the speaker feed), streaming it to a

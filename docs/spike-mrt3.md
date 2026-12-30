@@ -75,6 +75,34 @@ cancels out identically across both decks:
   sample `15 360`, where `RingConsumer` releases `b_out_0[0]` on the exact same
   mix sample as `a_8[0]`.
 
+### Live input alignment
+
+The live input (a microphone or line-in, `src-tauri/engine/src/input.rs`) is
+summed into the same tap, so a follower accompanies a musician as well as the
+opposite deck. Its alignment reference is different. A tapped deck and the
+follower share the output path, so their latencies cancel; a musician is heard
+in the room *before* the engine captures them ($L_{in}$: converter, capture
+buffer, the input ring's cushion) and the follower is heard *after* it renders
+($L_{out}$: the ~75 ms output ring, device buffer, converter). Left alone, the
+accompaniment would land $L = L_{in} + L_{out}$ behind the player.
+
+`Engine::start_a2a_follow(follower, tap, lead_frames)` takes $L$ as a **lead**:
+
+- the countdown shortens to `A2A_ANTICIPATION_FRAMES - lead_frames`, so
+  `b_out_k` is heard when the musician plays source frame `k + 8`;
+- the tapped deck is delayed by `lead_frames` inside the tap, so the tap stays
+  a picture of the room — the deck as the speakers play it against the
+  musician as the microphone hears them — and the follower stays sample-aligned
+  with the deck in the mix.
+
+The lead comes from the input's **Latency compensation** setting (default
+120 ms, capped at `A2A_MAX_LEAD_FRAMES` = 160 ms so the first step's inference
+round trip still fits the countdown) while the input is open, and is zero
+otherwise — exactly the cross-deck behaviour above. $L$ depends on the audio
+hardware, so it is a setting to tune by ear, not a constant
+(`docs/live-input-hardware-checklist.md`). A player who hears themselves only
+through **Monitor** sets it to zero: their reference is then the mix itself.
+
 ## LSDJ integration notes
 
 - **Storage migration (`magenta-rt-v3`)**: `magenta-rt 3.0.0` moved its default

@@ -179,6 +179,8 @@ pub struct HealthDto {
     pub master_gain_reduction_db: f32,
     /// Per-deck post-fader level (the channel meters, `getLevel`).
     pub deck_levels: Vec<f32>,
+    /// The live input's post-gain peak (the input meter); 0 while it is off.
+    pub input_level: f32,
     /// Frames rendered since start — the shared audio clock (`getContextTime`).
     pub context_frames: u64,
 }
@@ -193,6 +195,7 @@ impl From<Health> for HealthDto {
             master_peak: health.master_peak,
             master_gain_reduction_db: health.master_gain_reduction_db,
             deck_levels: health.deck_levels.to_vec(),
+            input_level: health.input_level,
             context_frames: health.context_frames,
         }
     }

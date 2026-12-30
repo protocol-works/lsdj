@@ -123,6 +123,8 @@ struct AudioState {
     main_name: Mutex<String>,
     /// The current cue device name (empty = "same as main" → combined).
     cue_name: Mutex<String>,
+    /// The live-input capture stream; `None` while the input is off.
+    input_stream: Mutex<Option<AudioStream>>,
 }
 
 /// Deck producer handles NOT owned by a sidecar (sidecars disabled, or a spawn
@@ -181,6 +183,7 @@ fn start_audio() -> (Host, AudioState, [DeckHandle; lsdj_engine::DECK_COUNT]) {
         device_started,
         main_name: Mutex::new(String::new()),
         cue_name: Mutex::new(String::new()),
+        input_stream: Mutex::new(None),
     };
     (host, state, deck_handles)
 }
@@ -516,6 +519,84 @@ fn set_cue_device(
     Ok(())
 }
 
+/// Enumerate the capture devices the live input can open.
+#[tauri::command]
+fn list_input_devices() -> Vec<String> {
+    engine_device::list_input_devices()
+}
+
+/// Open the live input on the capture device `name`, or close it for an empty
+/// name. Opens the new device FIRST and only swaps the engine's input ring on
+/// success, so a failed open leaves the current input untouched.
+fn open_input(host: &Host, audio: &AudioState, name: &str) -> Result<(), String> {
+    let stream = if name.is_empty() {
+        host.clear_input();
+        None
+    } else {
+        let (producer, ring) = host.new_input_ring();
+        let stream =
+            engine_device::open_input_stream(name, producer).map_err(|e| e.to_string())?;
+        let info = stream.info();
+        if !host.install_input(ring, engine_device::input_cushion_frames(info)) {
+            return Err(ENGINE_BUSY.into());
+        }
+        println!(
+            "lsdj-app: live input opened — device='{}' channels={} buffer={:?}",
+            info.device_name, info.device_channels, info.buffer_frames
+        );
+        Some(stream)
+    };
+    *audio.input_stream.lock().unwrap_or_else(|p| p.into_inner()) = stream;
+    Ok(())
+}
+
+/// Switch the live input's capture device by name (EMPTY = off). The store
+/// records the device only once it is open, so `input.device` always names a
+/// running stream — what the A2A coordinator reads as "the input is live".
+#[tauri::command]
+fn set_input_device(
+    host: tauri::State<'_, Host>,
+    audio: tauri::State<'_, AudioState>,
+    store: tauri::State<'_, store::InterfaceStore>,
+    name: String,
+) -> Result<(), String> {
+    open_input(&host, &audio, &name)?;
+    store.update_input(|input| input.device = name);
+    Ok(())
+}
+
+/// A partial edit of the live input's settings (serde camelCase).
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InputPatch {
+    gain_db: Option<f32>,
+    monitor: Option<bool>,
+    latency_ms: Option<f32>,
+}
+
+/// Edit the live input's gain, monitor, or latency compensation: clamped,
+/// mirrored into the store (which persists it), and pushed to the engine.
+#[tauri::command]
+fn set_input(
+    host: tauri::State<'_, Host>,
+    store: tauri::State<'_, store::InterfaceStore>,
+    patch: InputPatch,
+) {
+    let input = store.update_input(|input| {
+        if let Some(gain_db) = patch.gain_db {
+            input.gain_db = gain_db;
+        }
+        if let Some(monitor) = patch.monitor {
+            input.monitor = monitor;
+        }
+        if let Some(latency_ms) = patch.latency_ms {
+            input.latency_ms = latency_ms;
+        }
+    });
+    host.set_input_gain(input.gain());
+    host.set_input_monitor(input.monitor);
+}
+
 /// Set (and persist) the recordings folder — "" = Downloads. The picker's
 /// native dialog supplies real paths; the recorder recreates or falls back
 /// at start, so no validation beyond ownership is needed here.
@@ -658,6 +739,32 @@ pub fn run() {
                     shell_settings.cue_device.clone(),
                 );
                 store_state.set_recordings_folder(shell_settings.recordings_folder.clone());
+                // Hydrate the live input (settings.json is a file trust
+                // boundary, so `update_input` clamps). The device is recorded
+                // only if it opens; an unplugged interface boots with the
+                // input off rather than claiming a dead stream.
+                {
+                    let host = app.state::<Host>();
+                    let persisted = shell_settings.input.clone();
+                    let opened = !persisted.device.is_empty()
+                        && match open_input(&host, &audio_state, &persisted.device) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                eprintln!(
+                                    "lsdj-app: persisted input device '{}' not applied: {e}",
+                                    persisted.device
+                                );
+                                false
+                            }
+                        };
+                    let input = store_state.update_input(|input| {
+                        *input = store::InputSnap {
+                            device: if opened { persisted.device } else { String::new() },
+                            ..persisted
+                        };
+                    });
+                    host.set_input_gain(input.gain());
+                }
                 // Hydrate the persisted style-pad arrangements (ADR-0020
                 // phase B). The settings file is user-editable, so the same
                 // trust boundary as a preset load applies.
@@ -814,6 +921,9 @@ pub fn run() {
             list_output_devices,
             set_main_device,
             set_cue_device,
+            list_input_devices,
+            set_input_device,
+            set_input,
             set_recordings_folder,
             commands::set_crossfade,
             commands::set_eq,

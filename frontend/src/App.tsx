@@ -36,6 +36,7 @@ import { DeckColumn } from './deck/DeckColumn'
 import { useDeck } from './deck/useDeck'
 import { BeatView } from './mixer/BeatView'
 import { MixerStrip, type ChannelControls } from './mixer/MixerStrip'
+import { LiveInput } from './mixer/LiveInput'
 import { RecordControl } from './mixer/RecordControl'
 import { AccentPicker } from './ui/AccentPicker'
 import { OutputDevicePicker } from './ui/OutputDevicePicker'
@@ -932,6 +933,10 @@ function App() {
               mainDeviceName={mainDevice}
             />
           </div>
+        </section>
+        <section className="modelmgr__section">
+          <h3 className="modelmgr__heading">{t('settings.input.title')}</h3>
+          <LiveInput input={store?.input} />
         </section>
         {/* Where master-bus recordings are saved. Empty = the OS Downloads
             folder (the default); choosing a folder routes takes there. */}

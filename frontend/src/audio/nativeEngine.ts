@@ -476,10 +476,52 @@ export type InterfaceState = {
   mainDevice: string
   cueDevice: string
   recordingsFolder: string
+  /** The live audio input (a microphone or line-in). Optional so test fixtures
+   * need not set it; the shell snapshot always carries it. */
+  input?: InputConfig
   /** Whether the standalone MIDI-keyboard window (issue #49) is open — a shell
    * window-lifecycle read-back the drawer's toggle reflects. Optional so test
    * fixtures need not set it; the shell snapshot always carries it. */
   pianoWindowOpen?: boolean
+}
+
+/** The live audio input a musician plays into (mirrors Rust `store::InputSnap`).
+ * `device` names the open capture device ('' = off); `latencyMs` is how far an
+ * MRT3 follower leads the input so its reply lands on the musician's beat. */
+export type InputConfig = {
+  device: string
+  gainDb: number
+  monitor: boolean
+  latencyMs: number
+}
+
+/** Partial patch for `set_input` — the device has its own command, since
+ * opening one can fail. */
+export type InputPatch = Partial<Omit<InputConfig, 'device'>>
+
+/** The capture devices the live input can open, by name. */
+export function listInputDevices(): Promise<string[]> {
+  return invoke<string[]>('list_input_devices')
+}
+
+/** Open the live input on a capture device by name (empty = off). Rejects (the
+ * current input left untouched) when the device can't be opened. */
+export function setInputDevice(name: string): Promise<void> {
+  return invoke('set_input_device', { name })
+}
+
+/** Edit the live input's gain, monitor, or latency compensation. The monitor
+ * toggle is discrete; slider drags coalesce per field like `setDeckA2a`. */
+export function setInput(patch: InputPatch): void {
+  if (patch.monitor !== undefined) {
+    flushIntents()
+    void invoke('set_input', { patch }).catch(() => {})
+    return
+  }
+  const fields = Object.keys(patch).sort().join(',')
+  coalesceIntent(`set_input:${fields}`, () => {
+    void invoke('set_input', { patch }).catch(() => {})
+  })
 }
 
 /** Fetch the current interface-state snapshot (the projection's initial hydrate). */
@@ -885,6 +927,7 @@ type HealthDto = {
   masterPeak: number
   masterGainReductionDb: number
   deckLevels: number[]
+  inputLevel: number
   contextFrames: number
 }
 
@@ -1285,6 +1328,7 @@ export function createNativeEngine(): AudioEngine {
     setMainDevice: (name) => invoke('set_main_device', { name }),
     setCueDevice: (name) => invoke('set_cue_device', { name }),
     getMasterLevel: () => snapshot?.health.masterPeak ?? 0,
+    getInputLevel: () => snapshot?.health.inputLevel ?? 0,
     getMasterGainReduction: () => snapshot?.health.masterGainReductionDb ?? 0,
     // The engine taps the master bus on its render thread and streams it straight to
     // disk from Rust (the WAV never crosses IPC). The file opens at start, so the
