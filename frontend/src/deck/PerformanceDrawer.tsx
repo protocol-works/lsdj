@@ -247,14 +247,19 @@ export function PerformanceDrawer({
           <>
             <header className="deck__perform-head">
               <Switch
-                label={t('deck.perform.a2a.followDeck', { deck: otherDeckLabel })}
+                label={t(
+                  inputLive ? 'deck.perform.a2a.followDeckAndInput' : 'deck.perform.a2a.followDeck',
+                  { deck: otherDeckLabel },
+                )}
                 on={a2a.follow}
                 accent={deckId}
                 onClick={toggleA2aFollow}
               />
             </header>
             <p className="deck__perform-hint">
-              {t('deck.perform.a2a.followHint', { deck: otherDeckLabel })}
+              {t(inputLive ? 'deck.perform.a2a.followHintInput' : 'deck.perform.a2a.followHint', {
+                deck: otherDeckLabel,
+              })}
             </p>
             <p className="deck__perform-live" role="status">
               {!a2a.follow

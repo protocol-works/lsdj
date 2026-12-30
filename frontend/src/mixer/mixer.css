@@ -164,6 +164,61 @@
   }
 }
 
+/* ---------- live input control (top bar) ---------- */
+
+/* A signal LED + label, laid out like the record button beside it. */
+.input-control .ui-button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+/* Dark with no device; dim green while one is open; full green while sound
+   arrives; red while a clip is held. */
+.input-control__led {
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  background: var(--color-led-off);
+  border: 1px solid var(--color-border-strong);
+}
+
+.input-control__led--open,
+.input-control__led--signal {
+  background: var(--color-led-ok);
+  border-color: var(--color-led-ok);
+}
+
+.input-control__led--open {
+  opacity: 0.35;
+}
+
+.input-control__led--clip {
+  background: var(--color-led-danger);
+  border-color: var(--color-led-danger);
+}
+
+/* The panel the button opens: the same controls as the settings section, so
+   it drops that section's top margin and scrolls rather than run off a short
+   window. */
+.input-control__panel {
+  width: min(22rem, calc(100vw - 1rem));
+  max-height: calc(100vh - 6rem);
+  overflow-y: auto;
+  padding: var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-m);
+  background: var(--color-surface-raised);
+}
+
+.input-control__panel:focus {
+  outline: none;
+}
+
+.input-control__panel .settings-audio {
+  margin-top: 0;
+}
+
 /* ---------- beat view (M22) ---------- */
 
 .beatview {

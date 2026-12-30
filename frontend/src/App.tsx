@@ -36,7 +36,7 @@ import { DeckColumn } from './deck/DeckColumn'
 import { useDeck } from './deck/useDeck'
 import { BeatView } from './mixer/BeatView'
 import { MixerStrip, type ChannelControls } from './mixer/MixerStrip'
-import { LiveInput } from './mixer/LiveInput'
+import { InputControl, LiveInput } from './mixer/LiveInput'
 import { RecordControl } from './mixer/RecordControl'
 import { AccentPicker } from './ui/AccentPicker'
 import { OutputDevicePicker } from './ui/OutputDevicePicker'
@@ -879,6 +879,7 @@ function App() {
             devices={midi.devices}
             onSelectDevice={midi.selectDevice}
           />
+          <InputControl input={store?.input} decks={store?.decks} />
           <RecordControl recordingsFolder={recordingsFolder} />
           <Button onClick={() => setSettingsOpen(true)}>{t('settings.open')}</Button>
         </div>
@@ -936,7 +937,7 @@ function App() {
         </section>
         <section className="modelmgr__section">
           <h3 className="modelmgr__heading">{t('settings.input.title')}</h3>
-          <LiveInput input={store?.input} />
+          <LiveInput input={store?.input} decks={store?.decks} />
         </section>
         {/* Where master-bus recordings are saved. Empty = the OS Downloads
             folder (the default); choosing a folder routes takes there. */}
