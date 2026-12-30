@@ -291,6 +291,12 @@
     "recordingFor": "REC {{time}}",
     "recordingSaved": "Saved {{name}}",
     "recordingError": "Recording failed: {{message}}",
+    "input": {
+      "label": "Input",
+      "labelMonitoring": "Input → Master",
+      "buttonOff": "Live input: off",
+      "buttonOn": "Live input: {{device}}"
+    },
     "phase": "Beat phase"
   },
   "deck": {
@@ -332,8 +338,11 @@
       },
       "a2a": {
         "followDeck": "Follow deck {{deck}}",
+        "followDeckAndInput": "Follow live input + deck {{deck}}",
         "followHint": "On taps deck {{deck}} in sync (320 ms causal anticipation) whenever it plays; off generates standalone.",
         "statusFollowing": "Accompanying deck {{deck}} live",
+        "followHintInput": "On accompanies the live input, and deck {{deck}} whenever it plays; off generates standalone.",
+        "statusFollowingInput": "Accompanying the live input",
         "statusWaiting": "Standalone — waiting for deck {{deck}}",
         "statusStandalone": "Standalone — follow off",
         "role": "Target role",
@@ -497,6 +506,33 @@
     "models": "Deck realtime models",
     "modelDeck": "Deck {{id}}",
     "modelLibrary": "Model library",
+    "input": {
+      "title": "Live input",
+      "hint": "Play a microphone or instrument into LSDJ. An MRT3 deck with Follow on accompanies it.",
+      "device": "Input device",
+      "off": "Off",
+      "noDevices": "No input devices found. Connect a microphone or audio interface.",
+      "error": "Couldn't open input: {{message}}",
+      "jam": {
+        "accompanying": "Deck {{deck}} is accompanying you.",
+        "pressPlay": "Start deck {{deck}} and it will accompany you.",
+        "turnOnFollow": "Turn on Follow in deck {{deck}}'s Config and it will accompany you.",
+        "loadModel": "Load an MRT3 model on a deck and it will accompany you."
+      },
+      "level": "Input level",
+      "levelValue": "{{db}} dB",
+      "levelSilent": "No signal",
+      "levelClipping": "Clipping",
+      "dead": "Nothing is arriving from this device. Check it isn't muted, and that LSDJ is allowed to use the microphone in your system's privacy settings.",
+      "gain": "Gain — {{value}} dB",
+      "gainReset": "Reset gain",
+      "monitor": "Monitor in master",
+      "monitorHint": "Plays the input through the master and into recordings, about a tenth of a second late. To hear yourself in time, use your interface's direct monitoring.",
+      "latency": "Latency compensation — {{value}} ms",
+      "latencyReset": "Reset latency compensation",
+      "latencyHelpLabel": "About latency compensation",
+      "latencyHelp": "How long your sound takes to come back out as accompaniment. Raise it if the deck answers behind your beat, lower it if it rushes. Set 0 if you only hear yourself through Monitor."
+    },
     "recording": "Recording",
     "recordingFolder": "Recordings folder",
     "recordingFolderDefault": "Downloads (default)",

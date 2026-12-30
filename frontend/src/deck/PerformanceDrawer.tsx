@@ -155,6 +155,7 @@ export function PerformanceDrawer({
   const generation = snap?.generation ?? GENERATION_FALLBACK
   const a2aModel = isA2aModel(snap?.model)
   const a2a = snap?.a2a ?? A2A_FALLBACK
+  const inputLive = Boolean(storeState?.input?.device)
   const otherDeckLabel = deckId === 'a' ? 'B' : 'A'
   const roleParts = useMemo(() => parseRoleParts(a2a.role), [a2a.role])
 
@@ -246,20 +247,30 @@ export function PerformanceDrawer({
           <>
             <header className="deck__perform-head">
               <Switch
-                label={t('deck.perform.a2a.followDeck', { deck: otherDeckLabel })}
+                label={t(
+                  inputLive ? 'deck.perform.a2a.followDeckAndInput' : 'deck.perform.a2a.followDeck',
+                  { deck: otherDeckLabel },
+                )}
                 on={a2a.follow}
                 accent={deckId}
                 onClick={toggleA2aFollow}
               />
             </header>
             <p className="deck__perform-hint">
-              {t('deck.perform.a2a.followHint', { deck: otherDeckLabel })}
+              {t(inputLive ? 'deck.perform.a2a.followHintInput' : 'deck.perform.a2a.followHint', {
+                deck: otherDeckLabel,
+              })}
             </p>
             <p className="deck__perform-live" role="status">
               {!a2a.follow
                 ? t('deck.perform.a2a.statusStandalone')
                 : a2a.followingLive
-                  ? t('deck.perform.a2a.statusFollowing', { deck: otherDeckLabel })
+                  ? t(
+                      inputLive
+                        ? 'deck.perform.a2a.statusFollowingInput'
+                        : 'deck.perform.a2a.statusFollowing',
+                      { deck: otherDeckLabel },
+                    )
                   : t('deck.perform.a2a.statusWaiting', { deck: otherDeckLabel })}
             </p>
             <div className="deck__perform-divider" />

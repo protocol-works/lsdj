@@ -19,5 +19,10 @@
        refuse to load them next to a Developer-ID-signed parent, so disable it. -->
   <key>com.apple.security.cs.disable-library-validation</key>
   <true/>
+
+  <!-- The live input (a microphone or line-in): the hardened runtime refuses
+       capture devices without this, whatever the user answers the prompt. -->
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
 </dict>
 </plist>

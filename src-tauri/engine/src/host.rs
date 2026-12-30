@@ -53,7 +53,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use crate::telemetry::Telemetry;
 use crate::{
     DeckHandle, Engine, EqBand, FxKind, LoopSlotStatus, TrackStatus, A2A_TAP_RING_FRAMES, CHANNELS,
-    DECK_COUNT, LOOP_SLOT_COUNT, SAMPLE_RATE,
+    DECK_COUNT, INPUT_RING_FRAMES, LOOP_SLOT_COUNT, SAMPLE_RATE,
 };
 
 /// Output ring capacity in frames. Sized to a generous ~0.5 s so a slow device
@@ -394,11 +394,18 @@ enum Command {
     SwapCueRing(Producer<f32>),
     /// Flush any queued samples in a deck's live ring (model switch cleanup).
     FlushDeckRing(usize),
-    /// Start tapping the opposite deck's pre-EQ/FX audio into `Producer` for
-    /// MRT3 cross-deck A2A accompaniment on `deck`, arming the 320 ms sync offset.
-    StartA2aFollow(usize, Producer<f32>),
+    /// Start tapping the opposite deck's pre-EQ/FX audio (plus the live input)
+    /// into `Producer` for MRT3 A2A accompaniment on `deck`, arming the sync
+    /// offset. The last field is the follower's lead in frames.
+    StartA2aFollow(usize, Producer<f32>, usize),
     /// Stop MRT3 cross-deck A2A accompaniment on `deck`, closing its tap ring.
     StopA2aFollow(usize),
+    /// Install the live input's ring consumer and playout cushion (frames), or
+    /// close the input with `None`. The capture stream is opened on the matching
+    /// producer BEFORE this is sent, like an output-device switch.
+    SetInput(Option<(Consumer<f32>, usize)>),
+    SetInputGain(f32),
+    SetInputMonitor(bool),
 }
 
 /// A point-in-time copy of the per-deck state the IPC thread reads back: track
@@ -447,6 +454,9 @@ pub struct Health {
     /// Per-deck post-fader peak magnitude since the last read (read-and-reset) —
     /// the channel meters (`getLevel`).
     pub deck_levels: [f32; DECK_COUNT],
+    /// Live-input peak magnitude (post input gain) since the last read
+    /// (read-and-reset) — the input meter. 0 while no input is open.
+    pub input_level: f32,
     /// Total frames rendered since start — the shared audio clock the UI
     /// extrapolates positions in (`getContextTime`). Seconds = `/ SAMPLE_RATE`.
     pub context_frames: u64,
@@ -557,6 +567,29 @@ impl A2aTapConsumer {
         }
     }
 }
+
+/// Producer half of the live-input ring: the capture device callback's SOLE
+/// writer ([`crate::device::open_input_stream`]). Built off the render thread
+/// via [`Host::new_input_ring`].
+pub struct InputProducer(Producer<f32>);
+
+impl InputProducer {
+    /// **RT path (the capture callback's body).** Append one stereo frame; a
+    /// full ring drops it whole (the render thread has stalled — it trims the
+    /// backlog itself when it resumes). Wait-free.
+    #[inline]
+    pub fn push_frame(&mut self, left: f32, right: f32) {
+        if self.0.slots() >= CHANNELS as usize {
+            let _ = self.0.push(left);
+            let _ = self.0.push(right);
+        }
+    }
+}
+
+/// Consumer half of the live-input ring, handed to the render thread via
+/// [`Host::install_input`] once the capture stream is open on the matching
+/// [`InputProducer`]. Opaque: it only travels from the host into the engine.
+pub struct InputRing(Consumer<f32>);
 
 /// A freshly-built output ring producer (master OR cue) for an output-device
 /// switch. Built off the render thread ([`Host::new_output_ring`]) and handed
@@ -779,9 +812,42 @@ impl Host {
         (A2aTapProducer(tx), A2aTapConsumer { consumer: rx })
     }
 
-    /// Engage MRT3 cross-deck A2A accompaniment on `deck`, tapping `1 - deck`.
-    pub fn start_a2a_follow(&self, deck: usize, tap: A2aTapProducer) -> bool {
-        self.send(Command::StartA2aFollow(deck, tap.0))
+    /// Engage MRT3 A2A accompaniment on `deck`, tapping `1 - deck` and the live
+    /// input, with the follower leading its tap by `lead_frames` (see
+    /// [`Engine::start_a2a_follow`]).
+    pub fn start_a2a_follow(&self, deck: usize, tap: A2aTapProducer, lead_frames: usize) -> bool {
+        self.send(Command::StartA2aFollow(deck, tap.0, lead_frames))
+    }
+
+    /// Build a fresh live-input ring: the producer for the capture stream and
+    /// the consumer for [`install_input`](Self::install_input). Open the stream
+    /// FIRST and install only on success, so a device that fails to open leaves
+    /// the current input untouched.
+    pub fn new_input_ring(&self) -> (InputProducer, InputRing) {
+        let (tx, rx) = RingBuffer::<f32>::new(INPUT_RING_FRAMES * CHANNELS as usize);
+        (InputProducer(tx), InputRing(rx))
+    }
+
+    /// Hand the live-input ring to the render thread, replacing any current
+    /// input. Playout holds `cushion_frames` of buffered audio. Returns false
+    /// only if the command queue was momentarily full.
+    pub fn install_input(&self, ring: InputRing, cushion_frames: usize) -> bool {
+        self.send(Command::SetInput(Some((ring.0, cushion_frames))))
+    }
+
+    /// Close the live input: the engine reads silence from it from now on.
+    pub fn clear_input(&self) -> bool {
+        self.send(Command::SetInput(None))
+    }
+
+    /// Set the live input's linear gain.
+    pub fn set_input_gain(&self, gain: f32) {
+        self.send(Command::SetInputGain(gain));
+    }
+
+    /// Whether the live input is summed into the master.
+    pub fn set_input_monitor(&self, on: bool) {
+        self.send(Command::SetInputMonitor(on));
     }
 
     /// Disengage MRT3 cross-deck A2A accompaniment on `deck`.
@@ -979,6 +1045,7 @@ impl Host {
             master_peak: self.telemetry.take_master_peak(),
             master_gain_reduction_db: self.telemetry.take_master_gain_reduction_db(),
             deck_levels: std::array::from_fn(|d| self.telemetry.take_deck_peak(d)),
+            input_level: self.telemetry.take_input_peak(),
             context_frames: self.telemetry.frames_rendered(),
         }
     }
@@ -1166,8 +1233,12 @@ impl RenderLoop {
                 self.cue_output = cue;
             }
             Command::FlushDeckRing(d) => self.engine.flush_deck_ring(d),
-            Command::StartA2aFollow(d, tap) => self.engine.start_a2a_follow(d, tap),
+            Command::StartA2aFollow(d, tap, lead) => self.engine.start_a2a_follow(d, tap, lead),
             Command::StopA2aFollow(d) => self.engine.stop_a2a_follow(d),
+            // The replaced input's ring drops here, off the cpal callback.
+            Command::SetInput(input) => self.engine.set_input(input),
+            Command::SetInputGain(gain) => self.engine.set_input_gain(gain),
+            Command::SetInputMonitor(on) => self.engine.set_input_monitor(on),
         }
     }
 

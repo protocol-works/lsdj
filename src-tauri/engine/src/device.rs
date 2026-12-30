@@ -14,6 +14,9 @@
 //! via [`OutputResampler`] (ADR-0029). All device-rate knowledge lives here; the
 //! host's output ring stays a clean 48 kHz interleaved-stereo contract.
 //!
+//! The live input ([`open_input_stream`]) is the mirror image: a capture stream
+//! whose callback only pushes frames into the host's input ring.
+//!
 //! Graceful no-device exit: if no output device or no usable f32 config is
 //! available (likely in a sandbox / headless CI), [`run_stream`] returns
 //! [`DeviceError::Unavailable`] rather than hanging or panicking.
@@ -23,8 +26,8 @@ use cpal::{BufferSize, StreamConfig};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
 
-use crate::host::OutputConsumer;
-use crate::{Engine, CHANNELS, SAMPLE_RATE};
+use crate::host::{InputProducer, OutputConsumer};
+use crate::{Engine, CHANNELS, INPUT_CUSHION_FRAMES, SAMPLE_RATE};
 
 /// Requested device buffer size (frames). Clamped to the device's supported
 /// range; the granted size is reported back in [`StreamInfo`].
@@ -62,8 +65,8 @@ pub struct StreamInfo {
     pub buffer_frames: BufferSize,
 }
 
-/// A running output stream driving an [`Engine`]. The cpal stream stops when this
-/// is dropped; the `Engine` lives inside the callback for the stream's lifetime.
+/// A running device stream (an output draining the engine, or the live-input
+/// capture). The cpal stream stops when this is dropped.
 pub struct AudioStream {
     _stream: cpal::Stream,
     info: StreamInfo,
@@ -676,6 +679,123 @@ pub fn run_stream(mut engine: Engine) -> Result<AudioStream, DeviceError> {
         _stream: stream,
         info,
     })
+}
+
+/// Choose a capture device's config: 48000/f32, widest channel count (so both
+/// inputs of a two-input interface are open).
+//
+// ponytail: 48 kHz-capable inputs only — a device stuck at another rate (a
+// Bluetooth headset mic) is refused rather than resampled. Mirror
+// `OutputResampler` for capture when one is needed.
+fn pick_input_config(device: &cpal::Device) -> Option<cpal::SupportedStreamConfig> {
+    device.supported_input_configs().ok().and_then(|configs| {
+        configs
+            .filter(|cfg| {
+                cfg.sample_format() == cpal::SampleFormat::F32
+                    && cfg.min_sample_rate() <= SAMPLE_RATE
+                    && cfg.max_sample_rate() >= SAMPLE_RATE
+            })
+            .max_by_key(|cfg| cfg.channels())
+            .map(|cfg| cfg.with_sample_rate(SAMPLE_RATE))
+    })
+}
+
+/// Names of the capture devices the engine can open (a 48000/f32 config), for
+/// the picker. Off the RT path. Empty on a headless host.
+pub fn list_input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let Ok(devices) = host.input_devices() else {
+        return Vec::new();
+    };
+    devices
+        .filter(|device| pick_input_config(device).is_some())
+        .map(|device| device_name(&device))
+        .collect()
+}
+
+/// Open the capture device `name` and start pushing its audio into `producer`
+/// as interleaved-stereo 48 kHz frames — the live input a musician plays into.
+/// The first two device channels are summed to a centred mono signal, so a
+/// guitar or microphone on either input of an interface lands in both ears
+/// (and in both channels of an MRT3 follower's tap) instead of hard left.
+///
+/// The callback is the capture side's ONLY real-time path: it pushes into the
+/// wait-free ring under `assert_no_alloc` and does nothing else.
+//
+// ponytail: mono sum only. A stereo source (a keyboard's L/R pair) collapses to
+// mono; add a per-input channel-mode choice when someone needs the image.
+pub fn open_input_stream(
+    name: &str,
+    mut producer: InputProducer,
+) -> Result<AudioStream, DeviceError> {
+    let host = cpal::default_host();
+    let device = host
+        .input_devices()
+        .map_err(|e| DeviceError::Unavailable(format!("cannot enumerate input devices: {e}")))?
+        .find(|d| device_name(d) == name)
+        .ok_or_else(|| DeviceError::Unavailable(format!("input device '{name}' not found")))?;
+    let supported = pick_input_config(&device).ok_or_else(|| {
+        DeviceError::Unavailable(format!(
+            "input device '{name}' has no {SAMPLE_RATE} Hz f32 config"
+        ))
+    })?;
+
+    let device_channels = supported.channels();
+    let buffer_size = match supported.buffer_size() {
+        cpal::SupportedBufferSize::Range { min, max } => {
+            BufferSize::Fixed(REQUESTED_BUFFER.clamp(*min, *max))
+        }
+        cpal::SupportedBufferSize::Unknown => BufferSize::Fixed(REQUESTED_BUFFER),
+    };
+    let config = StreamConfig {
+        channels: device_channels,
+        sample_rate: SAMPLE_RATE,
+        buffer_size,
+    };
+    let info = StreamInfo {
+        device_name: name.to_string(),
+        device_channels,
+        sample_rate: SAMPLE_RATE,
+        buffer_frames: buffer_size,
+    };
+
+    let channels = device_channels as usize;
+    let err_fn = |e| eprintln!("lsdj-engine: input stream error: {e}");
+    let stream = device
+        .build_input_stream(
+            config,
+            move |data: &[f32], _info: &cpal::InputCallbackInfo| {
+                no_alloc(|| {
+                    for frame in data.chunks_exact(channels) {
+                        let mono = if channels >= 2 { frame[0] + frame[1] } else { frame[0] };
+                        producer.push_frame(mono, mono);
+                    }
+                });
+            },
+            err_fn,
+            None,
+        )
+        .map_err(|e| DeviceError::Stream(format!("failed to build input stream: {e}")))?;
+
+    stream
+        .play()
+        .map_err(|e| DeviceError::Stream(format!("failed to start input stream: {e}")))?;
+
+    Ok(AudioStream {
+        _stream: stream,
+        info,
+    })
+}
+
+/// The playout cushion for a capture stream: at least [`INPUT_CUSHION_FRAMES`],
+/// and never less than two of the device's callback blocks, so a device that
+/// only grants a large buffer does not run the input ring dry between bursts.
+pub fn input_cushion_frames(info: &StreamInfo) -> usize {
+    let block = match info.buffer_frames {
+        BufferSize::Fixed(frames) => frames as usize,
+        BufferSize::Default => REQUESTED_BUFFER as usize,
+    };
+    INPUT_CUSHION_FRAMES.max(2 * block)
 }
 
 /// Pre-size the scratch buffer (off the RT path), before it is moved into the

@@ -13,11 +13,17 @@
 //!   silent, the coordinator disengages the tap and returns a still-playing MRT3
 //!   worker to masked-input generation (`input_audio=None`) without dropping its
 //!   autoregressive KV cache.
+//!
+//! The **live input** (a microphone or line-in) rides the same tap: while it is
+//! open the engine sums it in beside the opposite deck, so a following MRT3 deck
+//! accompanies the musician — whether or not the opposite deck is playing — and
+//! leads its tap by the input's latency so the reply lands on their beat
+//! ([`lsdj_engine::Engine::start_a2a_follow`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tauri::{AppHandle, Manager};
@@ -33,6 +39,11 @@ use crate::store::{DeckSnap, InterfaceState, InterfaceStore, PlayModeSnap};
 /// via `InterfaceStore::watch`; the timeout catches engine-only transitions that
 /// do not touch the store immediately (e.g. a non-looping track reaching EOF).
 const COORDINATOR_POLL: Duration = Duration::from_millis(40);
+
+/// How long a changed lead must hold before a live follower is re-armed for it:
+/// re-arming flushes the follower and counts down afresh, so a latency slider
+/// mid-drag must not do it per tick.
+const LEAD_SETTLE: Duration = Duration::from_millis(250);
 
 /// Park interval for a live tap-forwarder thread while waiting for the next
 /// 40 ms (`1 920`-frame) chunk to accumulate in the engine's tap ring.
@@ -80,9 +91,11 @@ impl<'a> DeckFollowInput<'a> {
     }
 }
 
-/// Compute which decks (`[deck_a, deck_b]`) should actively run live cross-deck
-/// A2A accompaniment, given each deck's current state and which deck (if any) is
-/// already actively following (`current_active`).
+/// Compute which decks (`[deck_a, deck_b]`) should actively run live A2A
+/// accompaniment, given each deck's current state, which deck (if any) is
+/// already actively following (`current_active`), and whether the live input is
+/// open (`input_live`) — a source of its own, so a deck can follow it while the
+/// opposite deck is silent.
 ///
 /// Circular feedback guard: Deck A and Deck B must never simultaneously tap each
 /// other. If one deck is already actively following, it keeps priority while the
@@ -92,11 +105,13 @@ impl<'a> DeckFollowInput<'a> {
 pub fn plan_a2a_active(
     decks: [DeckFollowInput<'_>; DECK_COUNT],
     current_active: [bool; DECK_COUNT],
+    input_live: bool,
 ) -> [bool; DECK_COUNT] {
     let mut wants = [false; DECK_COUNT];
     for d in 0..DECK_COUNT {
         let other = 1 - d;
-        wants[d] = decks[d].can_follow() && decks[other].is_audible_source();
+        wants[d] =
+            decks[d].can_follow() && (input_live || decks[other].is_audible_source());
     }
     if wants[0] && wants[1] {
         if current_active[0] && !current_active[1] {
@@ -230,6 +245,7 @@ fn engage_follow(
     store: &InterfaceStore,
     deck: usize,
     epoch: u32,
+    lead_frames: usize,
 ) -> Option<ActiveTap> {
     // 1. Fence the sidecar reader onto `epoch` FIRST so any in-flight standalone
     //    `FRAME_PCM` chunk is dropped before the engine flushes the ring and
@@ -245,7 +261,7 @@ fn engage_follow(
         .to_string(),
     );
     let (tap_tx, tap_rx) = host.new_a2a_tap();
-    if !host.start_a2a_follow(deck, tap_tx) {
+    if !host.start_a2a_follow(deck, tap_tx, lead_frames) {
         sidecars.set_a2a_epoch(deck, 0);
         sidecars.send(
             deck,
@@ -301,6 +317,11 @@ fn disengage_follow(
 fn run_coordinator(app: AppHandle, inbox: mpsc::Receiver<()>, stop: Arc<AtomicBool>) {
     let mut taps: [Option<ActiveTap>; DECK_COUNT] = std::array::from_fn(|_| None);
     let mut active = [false; DECK_COUNT];
+    // The lead each active follower was armed with, and the lead the input
+    // currently asks for (with when it last changed, for `LEAD_SETTLE`).
+    let mut armed_leads = [0usize; DECK_COUNT];
+    let mut wanted_lead = 0usize;
+    let mut wanted_since = Instant::now();
     let mut epoch_counter: u32 = 0;
 
     while !stop.load(Ordering::Acquire) {
@@ -324,12 +345,21 @@ fn run_coordinator(app: AppHandle, inbox: mpsc::Receiver<()>, stop: Arc<AtomicBo
             deck_input(&state.decks[0], &host, 0),
             deck_input(&state.decks[1], &host, 1),
         ];
-        let target = plan_a2a_active(inputs, active);
+        let target = plan_a2a_active(inputs, active, !state.input.device.is_empty());
+        let lead_frames = state.input.lead_frames();
+        if lead_frames != wanted_lead {
+            wanted_lead = lead_frames;
+            wanted_since = Instant::now();
+        }
+        let lead_settled = wanted_since.elapsed() >= LEAD_SETTLE;
 
         // Disengage first so a direction hand-off (`[true, false]` → `[false, true]`)
         // cleanly tears down the outgoing tap before engaging the opposite one.
+        // A follower armed with a stale lead is torn down too, and re-engaged
+        // below with the settled one.
         for deck in 0..DECK_COUNT {
-            if active[deck] && !target[deck] {
+            let stale_lead = lead_settled && armed_leads[deck] != wanted_lead;
+            if active[deck] && (!target[deck] || stale_lead) {
                 disengage_follow(&host, &sidecars, &store, &state, deck, taps[deck].take());
                 active[deck] = false;
             }
@@ -337,9 +367,12 @@ fn run_coordinator(app: AppHandle, inbox: mpsc::Receiver<()>, stop: Arc<AtomicBo
         for deck in 0..DECK_COUNT {
             if !active[deck] && target[deck] {
                 let epoch = next_nonzero_epoch(&mut epoch_counter);
-                if let Some(tap) = engage_follow(&app, &host, &sidecars, &store, deck, epoch) {
+                if let Some(tap) =
+                    engage_follow(&app, &host, &sidecars, &store, deck, epoch, wanted_lead)
+                {
                     taps[deck] = Some(tap);
                     active[deck] = true;
+                    armed_leads[deck] = wanted_lead;
                 }
             }
         }
@@ -376,21 +409,21 @@ mod tests {
         b.realtime_playing = true;
 
         // Opposite deck silent → MRT3 runs standalone (`[false, false]`).
-        assert_eq!(plan_a2a_active([a, b], [false, false]), [false, false]);
+        assert_eq!(plan_a2a_active([a, b], [false, false], false), [false, false]);
 
         // Opposite deck starts playing a loaded track → Deck B follows live.
         a.mode = PlayModeSnap::Playback;
         a.track_playing = true;
-        assert_eq!(plan_a2a_active([a, b], [false, false]), [false, true]);
+        assert_eq!(plan_a2a_active([a, b], [false, false], false), [false, true]);
 
         // Turning `follow` off on Deck B drops back to standalone.
         b.follow = false;
-        assert_eq!(plan_a2a_active([a, b], [false, true]), [false, false]);
+        assert_eq!(plan_a2a_active([a, b], [false, true], false), [false, false]);
 
         // An MRT2 deck never engages A2A follow even if `follow` is true.
         b.follow = true;
         b.model = Some("mrt2_base");
-        assert_eq!(plan_a2a_active([a, b], [false, false]), [false, false]);
+        assert_eq!(plan_a2a_active([a, b], [false, false], false), [false, false]);
     }
 
     #[test]
@@ -402,11 +435,11 @@ mod tests {
         // A playing freeze/sample loop pad on Deck A counts as audible even if
         // Deck A's live transport is stopped.
         a.loop_playing = true;
-        assert_eq!(plan_a2a_active([a, b], [false, false]), [false, true]);
+        assert_eq!(plan_a2a_active([a, b], [false, false], false), [false, true]);
 
         // Switching models or crashing on the follower disengages immediately.
         b.switching_model = true;
-        assert_eq!(plan_a2a_active([a, b], [false, true]), [false, false]);
+        assert_eq!(plan_a2a_active([a, b], [false, true], false), [false, false]);
     }
 
     #[test]
@@ -417,10 +450,31 @@ mod tests {
         b.realtime_playing = true;
 
         // Simultaneous start: Deck A leads standalone, Deck B accompanies.
-        assert_eq!(plan_a2a_active([a, b], [false, false]), [false, true]);
+        assert_eq!(plan_a2a_active([a, b], [false, false], false), [false, true]);
 
         // If Deck A was already the active follower when Deck B started, Deck A
         // keeps following rather than flipping unexpectedly mid-phrase.
-        assert_eq!(plan_a2a_active([a, b], [true, false]), [true, false]);
+        assert_eq!(plan_a2a_active([a, b], [true, false], false), [true, false]);
+    }
+
+    #[test]
+    fn live_input_drives_follow_while_the_opposite_deck_is_silent() {
+        let a = idle_deck(Some("mrt2_small"));
+        let mut b = idle_deck(Some("mrt3_base"));
+        b.realtime_playing = true;
+
+        // Nothing to hear on Deck A: standalone until the input opens.
+        assert_eq!(plan_a2a_active([a, b], [false, false], false), [false, false]);
+        assert_eq!(plan_a2a_active([a, b], [false, false], true), [false, true]);
+
+        // The input never overrides the deck's own Follow switch.
+        b.follow = false;
+        assert_eq!(plan_a2a_active([a, b], [false, true], true), [false, false]);
+
+        // Two MRT3 decks still never tap each other: one accompanies, one leads.
+        let mut a = idle_deck(Some("mrt3_base"));
+        a.realtime_playing = true;
+        b.follow = true;
+        assert_eq!(plan_a2a_active([a, b], [false, false], true), [false, true]);
     }
 }

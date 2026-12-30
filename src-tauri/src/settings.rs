@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-use crate::store::{A2aSnap, GenerationSnap, InterfaceState, InterfaceStore};
+use crate::store::{A2aSnap, GenerationSnap, InputSnap, InterfaceState, InterfaceStore};
 
 /// The persisted shape. `#[serde(default)]` keeps old files readable as
 /// fields are added; empty strings are the defaults ("system default"
@@ -41,6 +41,8 @@ pub struct ShellSettings {
     pub deck_generations: Vec<GenerationSnap>,
     /// Per-deck MRT3 audio-to-audio accompaniment params, indexed by deck.
     pub deck_a2a: Vec<A2aSnap>,
+    /// The live audio input: its device, gain, and latency compensation.
+    pub input: InputSnap,
     pub crossfade: f32,
     pub cue_mix: f32,
 }
@@ -55,6 +57,7 @@ impl Default for ShellSettings {
             deck_mixers: Vec::new(),
             deck_generations: Vec::new(),
             deck_a2a: Vec::new(),
+            input: InputSnap::default(),
             crossfade: 0.5,
             cue_mix: 0.5,
         }
@@ -192,6 +195,7 @@ struct PersistedInterface {
     mixers: Vec<DeckMixerSetting>,
     generations: Vec<GenerationSnap>,
     a2a: Vec<A2aSnap>,
+    input: InputSnap,
     crossfade: f32,
     cue_mix: f32,
 }
@@ -236,6 +240,8 @@ fn persistable(state: &InterfaceState) -> PersistedInterface {
                 ..deck.a2a
             })
             .collect(),
+        // The monitor is never read back, so a toggle need not write disk.
+        input: InputSnap { monitor: false, ..state.input.clone() },
         crossfade: state.crossfade,
         cue_mix: state.cue_mix,
     }
@@ -262,6 +268,7 @@ pub fn watch_persistence(app: AppHandle, store: &InterfaceStore) {
                 s.deck_mixers = slice.mixers;
                 s.deck_generations = slice.generations;
                 s.deck_a2a = slice.a2a;
+                s.input = slice.input;
                 s.crossfade = slice.crossfade;
                 s.cue_mix = slice.cue_mix;
             });
@@ -344,11 +351,22 @@ mod tests {
                 cfg_audio: 1.1,
                 cfg_role: 3.2,
             }],
+            input: InputSnap {
+                device: "Scarlett 2i2".into(),
+                gain_db: 6.0,
+                monitor: false,
+                latency_ms: 95.0,
+            },
             crossfade: 0.25,
             cue_mix: 0.75,
         };
         save_to(&path, &settings);
         assert_eq!(load_from(&path), settings);
+        // A monitor flag in the file is ignored: the input never boots hot
+        // into the speakers.
+        std::fs::write(&path, r#"{"input":{"device":"Mic","monitor":true}}"#).unwrap();
+        let hydrated = load_from(&path).input;
+        assert_eq!((hydrated.device.as_str(), hydrated.monitor), ("Mic", false));
         // Legacy settings lacking `coherence` hydrate to the 1.0 HelloA2A default.
         std::fs::write(
             &path,

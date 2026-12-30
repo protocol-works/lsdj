@@ -470,7 +470,9 @@ impl MixGraph {
     /// Color FX insert, per-deck volume, equal-power crossfade + on-air gate, the
     /// master limiter, then the clip-guard ceiling clamp. Also derives the
     /// headphone cue feed.
-    /// `decks[d] = (left, right)` pre-EQ. Fills `deck_levels[d]` with each deck's
+    /// `decks[d] = (left, right)` pre-EQ. `direct` joins the master sum as it is,
+    /// ahead of the limiter — the monitored live input, which has no channel
+    /// strip. Fills `deck_levels[d]` with each deck's
     /// post-fader magnitude (for the channel meters — taken BEFORE the crossfade
     /// weight and the on-air gate, so a faded-out / off-air deck still meters its
     /// live level). Returns the mixed/limited/clamped master `(left, right)`, the
@@ -482,6 +484,7 @@ impl MixGraph {
     pub(crate) fn mix_frame(
         &mut self,
         decks: [(f32, f32); DECK_COUNT],
+        direct: (f32, f32),
         deck_levels: &mut [f32; DECK_COUNT],
     ) -> FrameOut {
         let mut in1 = [0.0f32; 1];
@@ -494,8 +497,7 @@ impl MixGraph {
             self.apply_crossfade(p);
         }
 
-        let mut mixed_l = 0.0f32;
-        let mut mixed_r = 0.0f32;
+        let (mut mixed_l, mut mixed_r) = direct;
         // Pre-fade-listen bus: cued decks' post-FX signal, independent of faders.
         let mut cue_l = 0.0f32;
         let mut cue_r = 0.0f32;
@@ -629,7 +631,7 @@ mod tests {
         let mut levels = [0.0f32; DECK_COUNT];
         let mut last_gain_a = graph.gains[0];
         for frame in 0..frames {
-            graph.mix_frame([(0.0, 0.0); DECK_COUNT], &mut levels);
+            graph.mix_frame([(0.0, 0.0); DECK_COUNT], (0.0, 0.0), &mut levels);
             let power = graph.gains[0] * graph.gains[0] + graph.gains[1] * graph.gains[1];
             assert!(
                 (power - 1.0).abs() < 1e-5,
@@ -647,7 +649,7 @@ mod tests {
         assert!((graph.gains[1] - 1.0).abs() < 1e-6, "deck B full after the glide");
 
         // Landed: further frames hold the endpoint (the ramp goes inactive).
-        graph.mix_frame([(0.0, 0.0); DECK_COUNT], &mut levels);
+        graph.mix_frame([(0.0, 0.0); DECK_COUNT], (0.0, 0.0), &mut levels);
         assert!((graph.gains[1] - 1.0).abs() < 1e-6, "endpoint holds after landing");
     }
 
@@ -663,7 +665,7 @@ mod tests {
         let mut levels = [0.0f32; DECK_COUNT];
         let mut last_level = f32::MAX;
         for frame in 0..frames {
-            graph.mix_frame([(0.5, 0.5), (0.0, 0.0)], &mut levels);
+            graph.mix_frame([(0.5, 0.5), (0.0, 0.0)], (0.0, 0.0), &mut levels);
             assert!(
                 levels[0] <= last_level + 1e-6,
                 "deck A level rose at frame {frame}: {last_level} -> {}",
@@ -674,7 +676,7 @@ mod tests {
         assert!(last_level.abs() < 1e-6, "deck A faded to silence after the glide");
 
         graph.set_volume(0, 1.0);
-        graph.mix_frame([(0.5, 0.5), (0.0, 0.0)], &mut levels);
+        graph.mix_frame([(0.5, 0.5), (0.0, 0.0)], (0.0, 0.0), &mut levels);
         assert!(
             (levels[0] - 0.5).abs() < 1e-6,
             "un-ramped set_volume snaps back instantly (got {})",

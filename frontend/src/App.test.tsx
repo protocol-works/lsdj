@@ -32,6 +32,7 @@ function makeEngine(): AudioEngine {
     startRecording: vi.fn(async () => '/Downloads/lsdj-take.wav'),
     stopRecording: vi.fn(async () => {}),
     getMasterLevel: vi.fn(() => 0),
+    getInputLevel: vi.fn(() => 0),
     getMasterGainReduction: vi.fn(() => 0),
   }
 }

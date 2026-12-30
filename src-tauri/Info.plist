@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Merged into the bundle's Info.plist by Tauri. macOS shows this when the
+       live input first opens a capture device; without it the OS kills the app
+       instead of asking. -->
+  <key>NSMicrophoneUsageDescription</key>
+  <string>LSDJ listens to the audio input you choose so its decks can accompany your playing.</string>
+</dict>
+</plist>

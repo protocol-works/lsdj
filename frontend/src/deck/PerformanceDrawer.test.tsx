@@ -411,4 +411,29 @@ describe('PerformanceDrawer', () => {
     expect(screen.getByRole('switch', { name: 'MIDI steering' })).toBeInTheDocument()
     expect(screen.getByRole('switch', { name: 'No drums' })).toBeInTheDocument()
   })
+
+  it('names the live input on Follow while one is open', () => {
+    vi.mocked(useInterfaceStore).mockReturnValue({
+      ...storeWith({
+        model: 'mrt3_base',
+        a2a: {
+          follow: true,
+          followingLive: true,
+          role: null,
+          temperature: 1.0,
+          topK: 30,
+          coherence: 1.0,
+          cfgMusiccoca: 1.4,
+          cfgAudio: 0.6,
+          cfgRole: 3.6,
+        },
+      }),
+      input: { device: 'Scarlett 2i2', gainDb: 0, monitor: false, latencyMs: 120 },
+    })
+    render(<PerformanceDrawer deckId="b" deckIndex={1} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Config' }))
+
+    expect(screen.getByRole('switch', { name: 'Follow live input + deck A' })).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('Accompanying the live input')
+  })
 })
